@@ -1,5 +1,6 @@
 //! Everything the window shows and the things that change it.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,8 +12,11 @@ use serde_json::{Value, json};
 use crate::commands;
 use crate::disk::{self, Disk, Root, Section};
 use crate::doc::Doc;
+use crate::find::{self, Find};
 use crate::front;
 use crate::ipc::{self, Reply, Request, Target};
+use crate::md;
+use crate::review::{self, Review};
 use crate::settings::{Session, Settings};
 use crate::site::{self, DevServer, ServerEvent, Site};
 use crate::theme::{Theme, Themes, Typography};
@@ -113,7 +117,7 @@ pub struct State {
     pub disk: Option<Disk>,
     pub sections: Vec<Section>,
     pub site: Option<Site>,
-    /// Why `margin.toml` could not be read, when it is there but broken.
+    /// Why `akapit.toml` could not be read, when it is there but broken.
     pub site_error: Option<String>,
     pub server: Option<DevServer>,
     pub server_status: ServerStatus,
@@ -126,9 +130,20 @@ pub struct State {
     /// to bind to, even in the frame the palette closes.
     pub palette_query: TextEdit,
     pub toast: Option<String>,
-    /// `margin open --wait` callers, answered when their file is closed.
+    /// `akapit open --wait` callers, answered when their file is closed.
     pub waiters: Vec<(PathBuf, Reply)>,
     pub web: WebPane,
+    /// The passage a note is being written about, and what is typed for it so far.
+    pub note_draft: Option<Range<usize>>,
+    pub note_text: TextEdit,
+    /// `akapit review --wait` callers, answered when the writer adds or settles something.
+    review_waiters: Vec<Reply>,
+    /// Whether a review of the open document is on disk, to remove once nothing is pending.
+    review_stored: bool,
+    /// The find bar, when it is open, and what is typed in its two fields.
+    pub find: Option<Find>,
+    pub find_query: TextEdit,
+    pub find_with: TextEdit,
     save_due: Option<f64>,
     /// The block of the text the preview was last scrolled to.
     preview_at: Option<usize>,
@@ -167,6 +182,11 @@ impl State {
         let session = if launch.headless { Session::default() } else { Session::load(&config_dir) };
         let (themes, theme_errors) = Themes::load(&config_dir.join("themes"));
         let view = launch.view.or_else(|| ViewMode::from_id(&session.view)).unwrap_or(ViewMode::Write);
+        if !session.spell_languages.is_empty() {
+            rune::spell::set_languages(&session.spell_languages);
+        }
+        // A press on text in the site's page puts the caret on that text here.
+        let on_press = handle.clone().map(|handle| -> crate::webview::OnPress { Box::new(move |text, before| handle.update(move |s: &mut State, tx| s.site_pressed(&text, &before, tx))) });
         let mut state = State {
             handle,
             config_dir,
@@ -188,7 +208,14 @@ impl State {
             palette_query: TextEdit::new(""),
             toast: settings_error.or_else(|| theme_errors.into_iter().next()),
             waiters: Vec::new(),
-            web: WebPane::new(),
+            web: WebPane::new(on_press),
+            note_draft: None,
+            note_text: TextEdit::new(""),
+            review_waiters: Vec::new(),
+            review_stored: false,
+            find: None,
+            find_query: TextEdit::new(""),
+            find_with: TextEdit::new(""),
             save_due: None,
             preview_at: None,
             site_at: None,
@@ -291,9 +318,12 @@ impl State {
 
     /// Opens a file or folder and brings the editor to it.
     pub fn open(&mut self, path: &Path, tx: &mut Tx) -> Result<(), String> {
+        let was = self.doc.path.clone();
         self.show_path(path)?;
         tx.focus("editor", false);
-        tx.scroll_to_instant("editor-scroll", 0.0, 0.0);
+        if self.doc.path != was {
+            tx.scroll_to_instant("editor-scroll", 0.0, 0.0);
+        }
         self.reveal_caret(tx);
         Ok(())
     }
@@ -330,6 +360,10 @@ impl State {
         self.close_doc();
         self.adding_property = false;
         self.doc = Doc::from_text(Some(path.clone()), text);
+        let review = Review::load(&self.config_dir, &path, self.doc.body());
+        self.review_stored = !review.items.is_empty();
+        self.doc.set_review(review);
+        self.refind();
         self.session.file = Some(path);
         self.sync_place();
         Ok(())
@@ -339,6 +373,7 @@ impl State {
     fn close_doc(&mut self) {
         self.save_now();
         self.save_due = None;
+        self.note_draft = None;
         let closed = self.doc.path.clone();
         let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiters).into_iter().partition(|(path, _)| Some(path) == closed.as_ref());
         self.waiters = waiting;
@@ -352,6 +387,10 @@ impl State {
         self.save_now();
         for (path, reply) in std::mem::take(&mut self.waiters) {
             reply(ipc::ok(json!({ "closed": path })));
+        }
+        let review = self.review_json();
+        for reply in std::mem::take(&mut self.review_waiters) {
+            reply(ipc::ok(review.clone()));
         }
     }
 
@@ -411,7 +450,7 @@ impl State {
             return;
         }
         let (session, dir) = (Session { view: self.view.id().into(), ..self.session.clone() }, self.config_dir.clone());
-        rune::task::spawn("margin-session", move || session.save(&dir)).ok();
+        rune::task::spawn("akapit-session", move || session.save(&dir)).ok();
     }
 
     // ---------------------------------------------------------------- editing
@@ -420,6 +459,7 @@ impl State {
     pub fn text_changed(&mut self, tx: &mut Tx) {
         self.doc.refresh();
         self.doc.touched = None;
+        self.refind();
         self.follow_caret(tx);
         if self.settings.autosave && self.doc.path.is_some() {
             self.save_due = Some(tx.clock() + AUTOSAVE_AFTER.as_secs_f64());
@@ -427,10 +467,25 @@ impl State {
         }
     }
 
-    /// Runs after a property's field changed.
-    pub fn props_changed(&mut self, tx: &mut Tx) {
+    /// Runs after the field of property `index` changed.
+    pub fn props_changed(&mut self, index: usize, tx: &mut Tx) {
         self.doc.props.revision += 1;
+        self.doc.typed_in_property(index);
         self.text_changed(tx);
+    }
+
+    /// Takes back the last change to the text or a property, or with `again` makes it again.
+    pub fn undo(&mut self, again: bool, tx: &mut Tx) {
+        let review = self.doc.review.revision;
+        let changed = if again { self.doc.redo() } else { self.doc.undo() };
+        if changed {
+            self.text_changed(tx);
+            self.reveal_caret(tx);
+        }
+        // Undoing an accept brings its suggestion back; an agent waiting for news hears of it.
+        if self.doc.review.revision != review {
+            self.review_changed(true);
+        }
     }
 
     pub fn toggle_property(&mut self, index: usize, tx: &mut Tx) {
@@ -505,7 +560,271 @@ impl State {
         let (Some(path), Some(disk)) = (&self.doc.path, &self.disk) else { return };
         if self.doc.dirty() && self.doc.conflict.is_none() {
             disk.send(disk::Request::Save { path: path.clone(), text: self.doc.text(), revision: self.doc.revision() });
+            // The passages moved with the text, so what is stored about them has to follow.
+            self.store_review();
         }
+    }
+
+    // ---------------------------------------------------------------- review
+
+    /// Writes the pending suggestions and notes beside the settings, or removes what was
+    /// written once nothing is pending.
+    fn store_review(&mut self) {
+        let (Some(path), Some(disk)) = (&self.doc.path, &self.disk) else { return };
+        let text = self.doc.review.stored(&self.doc.edit.text);
+        if text.is_some() || self.review_stored {
+            self.review_stored = text.is_some();
+            disk.send(disk::Request::Keep { path: Review::file(&self.config_dir, path), text });
+        }
+    }
+
+    /// Runs after a suggestion or note was added or settled. The writer's own changes are news
+    /// for an agent that waits for them.
+    fn review_changed(&mut self, by_writer: bool) {
+        self.store_review();
+        if by_writer && !self.review_waiters.is_empty() {
+            let review = self.review_json();
+            for reply in std::mem::take(&mut self.review_waiters) {
+                reply(ipc::ok(review.clone()));
+            }
+        }
+    }
+
+    /// Accepts, or rejects and resolves, one suggestion or note.
+    pub fn settle(&mut self, id: u32, accept: bool, by_writer: bool, tx: &mut Tx) -> Result<(), String> {
+        let outcome = self.doc.settle(id, accept).ok_or_else(|| format!("Nothing pending has the id {id}. `akapit review` lists what is."))?;
+        if outcome == "accepted" {
+            self.text_changed(tx);
+        }
+        self.review_changed(by_writer);
+        Ok(())
+    }
+
+    /// Accepts or rejects every suggestion. Notes stay.
+    pub fn settle_suggestions(&mut self, accept: bool, by_writer: bool, tx: &mut Tx) {
+        // Last first, so accepting one does not move the passages still to come.
+        let ids: Vec<u32> = self.doc.review.items.iter().rev().filter(|item| item.suggestion().is_some()).map(|item| item.id).collect();
+        for id in ids {
+            self.doc.settle(id, accept);
+        }
+        if accept {
+            self.text_changed(tx);
+        }
+        self.review_changed(by_writer);
+    }
+
+    /// Accepts or rejects the suggestion (or resolves the note) the caret is on and moves on to
+    /// the next. With the caret on none, it goes to the next one first, so nothing is settled
+    /// unseen.
+    pub fn settle_at_caret(&mut self, accept: bool, tx: &mut Tx) {
+        self.doc.refresh();
+        match self.doc.review.at(self.doc.edit.focus).map(|item| item.id) {
+            Some(id) => {
+                self.settle(id, accept, true, tx).ok();
+                if let Some(next) = self.doc.review.step(self.doc.edit.focus, true).map(|item| item.start) {
+                    self.go_to(next, tx);
+                }
+            }
+            None => self.review_step(true, tx),
+        }
+    }
+
+    /// Moves the caret to the next or the previous suggestion or note.
+    pub fn review_step(&mut self, forward: bool, tx: &mut Tx) {
+        self.doc.refresh();
+        match self.doc.review.step(self.doc.edit.focus, forward).map(|item| item.start) {
+            Some(at) => self.go_to(at, tx),
+            None => self.show_toast("No suggestions or notes here.", tx),
+        }
+    }
+
+    fn go_to(&mut self, at: usize, tx: &mut Tx) {
+        self.doc.edit.set_caret(at);
+        tx.focus("editor", false);
+        self.reveal_caret(tx);
+        self.follow_caret(tx);
+    }
+
+    /// Opens the field that takes a note about the selection, or the caret's paragraph.
+    pub fn start_note(&mut self, tx: &mut Tx) {
+        self.doc.refresh();
+        self.set_focus_mode(false, tx);
+        self.note_draft = Some(self.doc.passage_at_caret());
+        self.note_text = TextEdit::new("");
+        tx.focus_when_shown("note-field", false);
+    }
+
+    /// Keeps the note being written, or with `keep` false (or nothing typed) drops it.
+    pub fn finish_note(&mut self, keep: bool, tx: &mut Tx) {
+        let Some(range) = self.note_draft.take() else { return };
+        let text = self.note_text.text.trim().to_string();
+        let len = self.doc.body().len();
+        if keep && !text.is_empty() && range.end <= len && self.doc.body().is_char_boundary(range.start) && self.doc.body().is_char_boundary(range.end) {
+            self.doc.note(range, review::WRITER, &text);
+            self.review_changed(true);
+        }
+        tx.focus("editor", false);
+    }
+
+    /// The pending suggestions and notes and what became of the last ones, for `akapit review`.
+    pub fn review_json(&self) -> Value {
+        let doc = &self.doc;
+        let pending: Vec<Value> = doc
+            .review
+            .items
+            .iter()
+            .map(|item| {
+                let mut entry = json!({
+                    "id": item.id,
+                    "kind": item.kind.id(),
+                    "from": item.from,
+                    "line": doc.line_of(item.start),
+                    "passage": doc.body().get(item.range()).unwrap_or_default(),
+                    "text": item.text,
+                });
+                if let Some(new) = item.suggestion() {
+                    entry["new"] = json!(new);
+                }
+                entry
+            })
+            .collect();
+        json!({ "file": doc.path, "pending": pending, "closed": doc.review.closed })
+    }
+
+    /// Answers `akapit suggest`.
+    fn suggest(&mut self, text: String, find: Option<String>, all: bool, why: Option<String>, from: Option<String>) -> Result<Value, String> {
+        let from = agent_name(from)?;
+        let (range, new) = if all {
+            let (front, body) = text.split_at(md::body_start(&text));
+            if !front.is_empty() && front.trim_end() != self.doc.props.text().trim_end() {
+                return Err("Suggestions cover the body only. Send the front matter as it is, or leave it out; to change a property, edit the file.".into());
+            }
+            (0..self.doc.body().len(), body.to_string())
+        } else if let Some(passage) = find {
+            (self.doc.find_passage(&passage)?, text)
+        } else {
+            let (start, end) = self.doc.edit.range();
+            (start..end, text)
+        };
+        // Text piped in ends in a line break the passage it replaces may not have.
+        let old = &self.doc.body()[range.clone()];
+        let new = match (old.ends_with('\n'), new.ends_with('\n')) {
+            (true, false) => format!("{new}\n"),
+            (false, true) => new.trim_end_matches(['\n', '\r']).to_string(),
+            _ => new,
+        };
+        let added = self.doc.suggest(range, &new, &from, why.as_deref().unwrap_or("").trim());
+        if added.is_empty() {
+            return Err("The text already reads that way, so there is nothing to suggest.".into());
+        }
+        self.review_changed(false);
+        let mut answer = self.review_json();
+        answer["added"] = json!(added);
+        Ok(answer)
+    }
+
+    /// Answers `akapit note`.
+    fn note(&mut self, text: String, find: Option<String>, line: Option<usize>, from: Option<String>) -> Result<Value, String> {
+        let from = agent_name(from)?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("The note has no text.".into());
+        }
+        let range = match (find, line) {
+            (Some(passage), _) => self.doc.find_passage(&passage)?,
+            (None, Some(line)) => self.doc.block_at_line(line),
+            (None, None) => self.doc.passage_at_caret(),
+        };
+        let id = self.doc.note(range, &from, text);
+        self.review_changed(false);
+        let mut answer = self.review_json();
+        answer["added"] = json!([id]);
+        Ok(answer)
+    }
+
+    // ---------------------------------------------------------------- find
+
+    /// Opens the find bar on what is selected, with the replace field when asked.
+    pub fn open_find(&mut self, replacing: bool, tx: &mut Tx) {
+        let selected = self.doc.edit.selected();
+        if !selected.is_empty() && !selected.contains('\n') {
+            self.find_query = TextEdit::new(selected);
+        }
+        let len = self.find_query.text.len();
+        self.find_query.set_selection(0, len);
+        self.set_focus_mode(false, tx);
+        self.find = Some(Find { replacing: replacing || self.find.as_ref().is_some_and(|f| f.replacing), ..Find::default() });
+        self.refind();
+        tx.focus_when_shown("find-field", false);
+    }
+
+    pub fn close_find(&mut self, tx: &mut Tx) {
+        self.find = None;
+        tx.focus("editor", false);
+    }
+
+    /// Looks for the query again, after it or the text changed. The current match is the first
+    /// at or after the caret.
+    pub fn refind(&mut self) {
+        let Some(find) = &mut self.find else { return };
+        find.matches = find::matches(&self.doc.edit.text, &self.find_query.text);
+        let caret = self.doc.edit.range().0;
+        find.current = find.matches.iter().position(|m| m.start >= caret).or(if find.matches.is_empty() { None } else { Some(0) });
+    }
+
+    /// Runs after the query changed: looks again and shows the first match.
+    pub fn find_typed(&mut self, tx: &mut Tx) {
+        self.refind();
+        self.show_match(tx);
+    }
+
+    /// Goes to the next or the previous match, round at the ends.
+    pub fn find_step(&mut self, forward: bool, tx: &mut Tx) {
+        let Some(find) = &mut self.find else { return self.open_find(false, tx) };
+        let count = find.matches.len();
+        if count == 0 {
+            return;
+        }
+        find.current = Some(match find.current {
+            Some(at) if forward => (at + 1) % count,
+            Some(at) => (at + count - 1) % count,
+            None => 0,
+        });
+        self.show_match(tx);
+    }
+
+    /// Selects the current match in the text and brings it into view.
+    fn show_match(&mut self, tx: &mut Tx) {
+        let Some(found) = self.find.as_ref().and_then(|find| find.current.map(|at| find.matches[at].clone())) else { return };
+        self.doc.edit.set_selection(found.start, found.end);
+        tx.scroll_key_glide("find-current", ScrollAlign::Center, ScrollGlide::new());
+    }
+
+    /// Replaces the current match, or with `all` every match, with what the replace field holds.
+    pub fn find_replace(&mut self, all: bool, tx: &mut Tx) {
+        let Some(find) = &self.find else { return };
+        let targets: Vec<Range<usize>> = match (all, find.current) {
+            (true, _) => find.matches.clone(),
+            (false, Some(at)) => vec![find.matches[at].clone()],
+            (false, None) => Vec::new(),
+        };
+        let Some(last) = targets.last().cloned() else { return };
+        let with = self.find_with.text.clone();
+        self.doc.edit.undo_group(|edit| {
+            // Last first, so the matches still to come stay where they were found.
+            for target in targets.iter().rev() {
+                edit.set_selection(target.start, target.end);
+                edit.insert(&with);
+            }
+        });
+        if all {
+            self.show_toast(format!("Replaced {}", plural(targets.len(), "match", "matches")), tx);
+        } else {
+            // On to the match after the one replaced.
+            self.doc.edit.set_caret(last.start + with.len());
+        }
+        self.text_changed(tx);
+        self.show_match(tx);
     }
 
     fn disk_event(&mut self, event: disk::Event, tx: &mut Tx) {
@@ -580,6 +899,25 @@ impl State {
         self.persist();
     }
 
+    /// Shows the Markdown marks everywhere, or only around the caret.
+    pub fn toggle_marks(&mut self, tx: &mut Tx) {
+        self.session.hide_marks = !self.session.hide_marks;
+        self.show_toast(if self.session.hide_marks { "Markdown marks show only where the caret is" } else { "Markdown marks always show" }, tx);
+        self.persist();
+    }
+
+    pub fn set_spellcheck(&mut self, on: bool) {
+        self.session.spellcheck = on;
+        self.persist();
+    }
+
+    /// Checks spelling in these languages from now on. None means the system's.
+    pub fn set_spell_languages(&mut self, languages: Vec<String>) {
+        rune::spell::set_languages(&languages);
+        self.session.spell_languages = languages;
+        self.persist();
+    }
+
     // ---------------------------------------------------------------- site
 
     /// The dev server address of the open file's page.
@@ -616,6 +954,19 @@ impl State {
                 self.server = None;
             }
         }
+    }
+
+    /// Puts the caret where the writer pressed in the site's page: on the passage that reads
+    /// `shown`, as far into it as `before` goes.
+    pub fn site_pressed(&mut self, shown: &str, before: &str, tx: &mut Tx) {
+        self.doc.refresh();
+        let Some(at) = self.doc.scan.locate(self.doc.body(), shown, before) else { return };
+        self.doc.edit.set_caret(at);
+        // The page is already where the writer is looking, so it is not scrolled to follow.
+        self.site_at = self.doc.scan.heading_path(at).last().map(|h| h.title.clone());
+        self.site_follow_due = false;
+        tx.focus("editor", false);
+        self.reveal_caret(tx);
     }
 
     pub fn stop_server(&mut self) {
@@ -659,7 +1010,7 @@ impl State {
                 let c = site.collection_named(name).ok_or_else(|| format!("No collection named {name}. This site has: {}", names.join(", ")))?;
                 (site.root.join(&c.dir), c.template.clone())
             }
-            (None, Some(name)) => return Err(format!("There is no site here to hold a collection named {name}. Run `margin init` in the site's folder first.")),
+            (None, Some(name)) => return Err(format!("There is no site here to hold a collection named {name}. Run `akapit init` in the site's folder first.")),
             (Some(site), None) => {
                 let current = self.doc.path.as_deref().and_then(|p| site.collection_of(p));
                 match current.or(site.config.collections.first()) {
@@ -690,8 +1041,10 @@ impl State {
 
     // ---------------------------------------------------------------- the control socket
 
-    /// Answers one request from the `margin` command line.
+    /// Answers one request from the `akapit` command line.
     pub fn request(&mut self, request: Request, reply: Reply, tx: &mut Tx) {
+        // Offsets in a request are read against the text as it is now.
+        self.doc.refresh();
         let answer = match request {
             Request::Open { path, line, wait } => {
                 let opened = path.as_deref().map_or(Ok(()), |p| self.open(p, tx));
@@ -704,7 +1057,10 @@ impl State {
                     Ok(()) => {
                         if let Some(line) = line {
                             self.doc.go_to_line(line);
-                            self.reveal_caret(tx);
+                            // A file that was just opened is laid out by the next frame, and
+                            // only then has a line to scroll to.
+                            self.reveal_due = true;
+                            tx.request_poll();
                         }
                         match self.doc.path.clone().filter(|_| wait) {
                             Some(path) => {
@@ -720,7 +1076,7 @@ impl State {
             Request::Status => Ok(self.status()),
             Request::Text => Ok(json!({ "file": self.doc.path, "text": self.doc.text() })),
             Request::Selection => {
-                // Offsets count from the top of the file, like the text `margin text` prints.
+                // Offsets count from the top of the file, like the text `akapit text` prints.
                 let front = self.doc.props.text().len();
                 let (start, end) = self.doc.edit.range();
                 let (line, column) = self.doc.caret_position();
@@ -733,6 +1089,30 @@ impl State {
                 }
                 self.text_changed(tx);
                 Ok(self.status())
+            }
+            Request::Suggest { text, find, all, why, from } => self.suggest(text, find, all, why, from),
+            Request::Note { text, find, line, from } => self.note(text, find, line, from),
+            Request::Review { wait: true } => {
+                self.review_waiters.push(reply);
+                return;
+            }
+            Request::Review { wait: false } => Ok(self.review_json()),
+            Request::Settle { ids, all, accept } => {
+                let unknown: Vec<String> = ids.iter().filter(|id| self.doc.review.get(**id).is_none()).map(u32::to_string).collect();
+                if !unknown.is_empty() {
+                    Err(format!("Nothing pending has the id {}. `akapit review` lists what is.", unknown.join(", ")))
+                } else {
+                    if all {
+                        self.settle_suggestions(accept, false, tx);
+                    }
+                    // Last first, so accepting one does not move the passages still to come.
+                    let mut ids = ids;
+                    ids.sort_by_key(|id| std::cmp::Reverse(self.doc.review.get(*id).map_or(0, |item| item.start)));
+                    for id in ids {
+                        self.settle(id, accept, false, tx).ok();
+                    }
+                    Ok(self.review_json())
+                }
             }
             Request::Run { id } => commands::run(self, &id, tx).map(|()| self.status()),
             Request::Commands => Ok(json!({ "commands": commands::COMMANDS.iter().map(|c| json!({ "id": c.id, "title": c.title, "keys": c.keys })).collect::<Vec<_>>() })),
@@ -750,7 +1130,7 @@ impl State {
         });
     }
 
-    /// What the writer is looking at, for `margin status`.
+    /// What the writer is looking at, for `akapit status`.
     pub fn status(&self) -> Value {
         let (line, column) = self.doc.caret_position();
         let front = self.doc.props.text().len();
@@ -772,6 +1152,10 @@ impl State {
             "focus": self.focus_mode,
             "sidebar": self.session.sidebar,
             "theme": self.session.theme,
+            "review": {
+                "suggestions": self.doc.review.items.iter().filter(|item| item.suggestion().is_some()).count(),
+                "notes": self.doc.review.items.iter().filter(|item| item.suggestion().is_none()).count(),
+            },
             "site": self.site.as_ref().map(|site| json!({
                 "root": site.root,
                 "page": self.page_url(),
@@ -793,6 +1177,8 @@ impl State {
             if clock > 0.0 {
                 self.reveal_due = false;
                 self.reveal_caret(tx);
+                // The preview and the site's page go where `akapit open --line` put the caret.
+                self.follow_caret(tx);
             } else {
                 tx.wake_after_key(REVEAL, Duration::from_millis(1));
             }
@@ -824,7 +1210,7 @@ impl State {
                 }
             }
         }
-        let title = format!("{} — Margin", self.doc.title());
+        let title = format!("{} — Akapit", self.doc.title());
         if title != self.title_shown {
             tx.set_title(title.clone());
             self.title_shown = title;
@@ -836,6 +1222,20 @@ impl State {
         }
         changed
     }
+}
+
+/// The name a suggestion or note from the command line carries. The writer's own name is taken.
+fn agent_name(from: Option<String>) -> Result<String, String> {
+    let name = from.map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| "agent".into());
+    if name.eq_ignore_ascii_case(review::WRITER) {
+        return Err("`writer` is the person at the keyboard. Pass --as with the agent's own name.".into());
+    }
+    Ok(name)
+}
+
+/// `1 match`, `3 matches`.
+pub fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// Minutes to read `words` at 220 a minute, the pace peelar.dev prints under a title.

@@ -28,6 +28,8 @@ pub enum Request {
     Watch { path: PathBuf, text_hash: u64 },
     Unwatch,
     Save { path: PathBuf, text: String, revision: u64 },
+    /// Write a small file of the app's own, or remove it when there is nothing to keep.
+    Keep { path: PathBuf, text: Option<String> },
     /// The folders to list in the sidebar.
     List(Vec<Root>),
 }
@@ -96,6 +98,14 @@ impl Disk {
                         }
                         list_due = Instant::now();
                         on_event(Event::Saved { path, revision, error });
+                    }
+                    Ok(Request::Keep { path, text }) => {
+                        // Losing this file loses pending notes, not the writer's text, so a
+                        // failure is not worth interrupting them for.
+                        match text {
+                            Some(text) => drop(write(&path, &text)),
+                            None => drop(std::fs::remove_file(&path)),
+                        }
                     }
                     Ok(Request::List(new_roots)) => {
                         roots = new_roots;
@@ -225,7 +235,7 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("margin-disk-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("akapit-disk-{name}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir

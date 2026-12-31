@@ -1,6 +1,6 @@
 //! The site a Markdown file belongs to: where its page lives and how to run the dev server.
 //!
-//! A site is a folder with a `margin.toml`:
+//! A site is a folder with an `akapit.toml`:
 //!
 //! ```toml
 //! [site]
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-pub const CONFIG_FILE: &str = "margin.toml";
+pub const CONFIG_FILE: &str = "akapit.toml";
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +71,7 @@ pub struct Site {
 }
 
 impl Site {
-    /// The site that holds `path`: the nearest folder above it with a `margin.toml`.
+    /// The site that holds `path`: the nearest folder above it with an `akapit.toml`.
     pub fn find(path: &Path) -> Option<Result<Site, String>> {
         let root = path.ancestors().find(|dir| dir.join(CONFIG_FILE).is_file())?;
         Some(Site::load(root))
@@ -107,7 +107,7 @@ impl Site {
     }
 }
 
-/// A `margin.toml` for the site in `root`, guessed from what is there: the package manager from
+/// An `akapit.toml` for the site in `root`, guessed from what is there: the package manager from
 /// its lockfile, the port from the framework, every folder under `src/content` or `content`
 /// that holds Markdown, and each folder's route from the pages the site defines.
 pub fn detect_config(root: &Path) -> String {
@@ -207,7 +207,14 @@ impl DevServer {
                 return on_event(ServerEvent::Failed(format!("Cannot read a host and port from {url}")));
             };
             if answers(&address) {
-                return on_event(ServerEvent::Ready { reused: true });
+                on_event(ServerEvent::Ready { reused: true });
+                // Someone else's server. When it goes away, ours takes its place.
+                while answers(&address) {
+                    std::thread::sleep(Duration::from_millis(1000));
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
             }
             let mut child = match spawn_in_shell(&root, &command) {
                 Ok(child) => child,
@@ -252,10 +259,26 @@ impl Drop for DevServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(pid) = self.child_pid.lock().unwrap().take() {
-            // The server runs in its own process group so its children (node, esbuild) go too.
-            Command::new("kill").args(["-TERM", "--", &format!("-{pid}")]).status().ok();
+            // Each one by name: a package manager runs its script in a process group of its own,
+            // so a signal to the shell's group would not reach the server.
+            let family = family(pid).iter().map(u32::to_string).collect::<Vec<_>>();
+            Command::new("kill").arg("-TERM").args(family).stderr(Stdio::null()).status().ok();
         }
     }
+}
+
+/// The process `pid` and every process started by it or by one of those.
+fn family(pid: u32) -> Vec<u32> {
+    let listed = Command::new("ps").args(["-axo", "pid=,ppid="]).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+    let parents: Vec<(u32, u32)> = listed.lines().filter_map(|line| line.trim().split_once(char::is_whitespace)).filter_map(|(child, parent)| Some((child.parse().ok()?, parent.trim().parse().ok()?))).collect();
+    let mut family = vec![pid];
+    let mut at = 0;
+    while at < family.len() {
+        let parent = family[at];
+        family.extend(parents.iter().filter(|(_, of)| *of == parent).map(|(child, _)| *child));
+        at += 1;
+    }
+    family
 }
 
 /// Runs `command` through the user's shell. Started from a terminal, the app already has their
@@ -387,7 +410,7 @@ mod tests {
 
     #[test]
     fn detection_reads_the_framework_package_manager_content_folders_and_routes() {
-        let root = std::env::temp_dir().join(format!("margin-detect-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("akapit-detect-{}", std::process::id()));
         for dir in ["src/content/blog", "src/content/empty", "src/content/feed", "src/content/notes", "src/pages/notes", "src/pages/og"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -409,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_site_without_a_pages_folder_routes_each_folder_under_its_name() {
-        let root = std::env::temp_dir().join(format!("margin-detect-plain-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("akapit-detect-plain-{}", std::process::id()));
         std::fs::create_dir_all(root.join("content/posts")).unwrap();
         std::fs::write(root.join("content/posts/a.md"), "").unwrap();
         std::fs::write(root.join("hugo.toml"), "").unwrap();
@@ -429,19 +452,27 @@ mod tests {
         let port = free_port();
         let url = format!("http://127.0.0.1:{port}");
         let (tx, rx) = mpsc::channel();
-        let command = format!("echo starting; python3 -m http.server {port} --bind 127.0.0.1");
+        // As a package manager does, the server runs in a process group of its own.
+        let command = format!("echo starting; python3 -c 'import os; os.setpgrp(); os.execvp(\"python3\", [\"python3\", \"-m\", \"http.server\", \"{port}\", \"--bind\", \"127.0.0.1\"])' & wait");
         let server = DevServer::start(Path::new("/tmp"), &command, &url, move |e| tx.send(e).unwrap());
         assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(ServerEvent::Ready { reused: false }));
         assert!(server.log_tail(5).contains("starting"));
 
         // A second start for the same address finds the running server instead of spawning one.
         let (tx2, rx2) = mpsc::channel();
-        let second = DevServer::start(Path::new("/tmp"), "exit 7", &url, move |e| tx2.send(e).unwrap());
+        let found = DevServer::start(Path::new("/tmp"), "exit 7", &url, move |e| tx2.send(e).unwrap());
         assert_eq!(rx2.recv_timeout(Duration::from_secs(5)), Ok(ServerEvent::Ready { reused: true }));
-        drop(second);
+        drop(found);
         assert!(answers(&format!("127.0.0.1:{port}")), "dropping a reused server leaves it running");
 
+        // A server that was found and then goes away is replaced by one of our own.
+        let (tx3, rx3) = mpsc::channel();
+        let heir = DevServer::start(Path::new("/tmp"), &command, &url, move |e| tx3.send(e).unwrap());
+        assert_eq!(rx3.recv_timeout(Duration::from_secs(5)), Ok(ServerEvent::Ready { reused: true }));
         drop(server);
+        assert_eq!(rx3.recv_timeout(Duration::from_secs(20)), Ok(ServerEvent::Ready { reused: false }));
+
+        drop(heir);
         let gone = (0..50).any(|_| {
             std::thread::sleep(Duration::from_millis(100));
             !answers(&format!("127.0.0.1:{port}"))

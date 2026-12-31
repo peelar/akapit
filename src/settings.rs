@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// `$MARGIN_CONFIG_DIR`, else `$XDG_CONFIG_HOME/margin`, else `~/.config/margin`.
+/// `$AKAPIT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/akapit`, else `~/.config/akapit`.
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("MARGIN_CONFIG_DIR") {
+    if let Some(dir) = std::env::var_os("AKAPIT_CONFIG_DIR") {
         return dir.into();
     }
     if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join("margin");
+        return PathBuf::from(dir).join("akapit");
     }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/margin")
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/akapit")
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -61,9 +61,9 @@ impl Settings {
     }
 }
 
-pub const SETTINGS_TEMPLATE: &str = r#"# Margin settings. Saving this file applies it.
+pub const SETTINGS_TEMPLATE: &str = r#"# Akapit settings. Saving this file applies it.
 
-# The theme for light mode and for dark mode. `margin theme` lists them.
+# The theme for light mode and for dark mode. `akapit theme` lists them.
 # light = "paper"
 # dark = "ink"
 
@@ -94,11 +94,16 @@ pub struct Session {
     pub sidebar: bool,
     /// Added to the font size by Bigger and Smaller.
     pub zoom: f32,
+    /// Show Markdown marks (`**`, `#`, link addresses) only around the caret.
+    pub hide_marks: bool,
+    pub spellcheck: bool,
+    /// The languages to check spelling in. Empty means the system's.
+    pub spell_languages: Vec<String>,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Session { theme: "auto".into(), file: None, folder: None, view: "write".into(), sidebar: true, zoom: 0.0 }
+        Session { theme: "auto".into(), file: None, folder: None, view: "write".into(), sidebar: true, zoom: 0.0, hide_marks: true, spellcheck: true, spell_languages: Vec::new() }
     }
 }
 
@@ -120,7 +125,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("margin-settings-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("akapit-settings-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -156,7 +161,7 @@ mod tests {
     #[test]
     fn a_session_survives_a_round_trip() {
         let dir = temp_dir("session");
-        let session = Session { theme: "ink".into(), file: Some("/a/b.md".into()), folder: None, view: "site".into(), sidebar: false, zoom: 2.0 };
+        let session = Session { theme: "ink".into(), file: Some("/a/b.md".into()), view: "site".into(), sidebar: false, zoom: 2.0, hide_marks: false, spell_languages: vec!["pl".into(), "en-US".into()], ..Session::default() };
         session.save(&dir);
         assert_eq!(Session::load(&dir), session);
         assert_eq!(Session::load(&dir.join("missing")), Session::default());

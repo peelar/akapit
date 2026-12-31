@@ -1,4 +1,4 @@
-//! The control socket: how the `margin` command line talks to the running app.
+//! The control socket: how the `akapit` command line talks to the running app.
 //!
 //! One request per connection, as a line of JSON, answered by one line of JSON:
 //! `{"cmd":"open","path":"/abs/post.md"}` then `{"ok":true,…}` or `{"ok":false,"error":"…"}`.
@@ -40,6 +40,44 @@ pub enum Request {
         #[serde(default)]
         target: Target,
     },
+    /// Propose a change for the writer to accept or reject. `text` replaces the one place
+    /// `find` occurs, else the selection, or with `all` the whole text.
+    Suggest {
+        text: String,
+        #[serde(default)]
+        find: Option<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        why: Option<String>,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Leave a note on the one place `find` occurs, else on the paragraph at `line`, else on
+    /// the selection or the caret's paragraph.
+    Note {
+        text: String,
+        #[serde(default)]
+        find: Option<String>,
+        #[serde(default)]
+        line: Option<usize>,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// The pending suggestions and notes. With `wait`, the answer comes when the writer adds
+    /// or settles one.
+    Review {
+        #[serde(default)]
+        wait: bool,
+    },
+    /// Accept, or reject and resolve, the items with these ids, or with `all` every suggestion.
+    Settle {
+        #[serde(default)]
+        ids: Vec<u32>,
+        #[serde(default)]
+        all: bool,
+        accept: bool,
+    },
     /// Any command the app has, by id. `Commands` lists them.
     Run { id: String },
     Commands,
@@ -71,15 +109,15 @@ pub fn error(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": message.into() })
 }
 
-/// Where the app listens. `MARGIN_SOCKET` overrides it, so tests and a second instance can have
+/// Where the app listens. `AKAPIT_SOCKET` overrides it, so tests and a second instance can have
 /// their own.
 pub fn socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("MARGIN_SOCKET") {
+    if let Some(path) = std::env::var_os("AKAPIT_SOCKET") {
         return path.into();
     }
     match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) => PathBuf::from(dir).join("margin.sock"),
-        None => crate::settings::config_dir().join("margin.sock"),
+        Some(dir) => PathBuf::from(dir).join("akapit.sock"),
+        None => crate::settings::config_dir().join("akapit.sock"),
     }
 }
 
@@ -93,7 +131,7 @@ pub fn request(socket: &Path, request: &Request) -> io::Result<Value> {
     let mut answer = String::new();
     BufReader::new(stream).read_line(&mut answer)?;
     if answer.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Margin closed the connection without answering"));
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Akapit closed the connection without answering"));
     }
     serde_json::from_str(&answer).map_err(io::Error::other)
 }
@@ -105,7 +143,7 @@ pub type Reply = Box<dyn FnOnce(Value) + Send>;
 /// `AddrInUse` when another instance already answers there.
 pub fn serve(socket: &Path, handler: impl Fn(Request, Reply) + Send + Sync + 'static) -> io::Result<()> {
     if UnixStream::connect(socket).is_ok() {
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, "Margin is already running"));
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "Akapit is already running"));
     }
     // A socket file nobody answers on was left by an instance that did not exit cleanly.
     std::fs::remove_file(socket).ok();
@@ -145,7 +183,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn temp_socket(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("margin-{name}-{}.sock", std::process::id()))
+        std::env::temp_dir().join(format!("akapit-{name}-{}.sock", std::process::id()))
     }
 
     #[test]

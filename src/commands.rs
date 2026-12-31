@@ -1,5 +1,5 @@
 //! Every action the app has, in one table. The menu bar, the keyboard, the palette and
-//! `margin run <id>` all go through [`run`], so anything a person can do, an agent can too.
+//! `akapit run <id>` all go through [`run`], so anything a person can do, an agent can too.
 
 use std::sync::OnceLock;
 
@@ -28,6 +28,13 @@ pub const COMMANDS: &[Command] = &[
     command("file.reveal", "Reveal in Finder", "", "File"),
     command("file.copy-path", "Copy File Path", "", "File"),
     command("settings.open", "Open Settings", "mod+comma", "File"),
+    command("edit.undo", "Undo", "", ""),
+    command("edit.redo", "Redo", "", ""),
+    command("find.open", "Find…", "mod+f", "Edit"),
+    command("find.replace", "Find and Replace…", "mod+alt+f", "Edit"),
+    command("find.next", "Find Next", "mod+g", "Edit"),
+    command("find.previous", "Find Previous", "mod+shift+g", "Edit"),
+    command("spell.toggle", "Check Spelling While Typing", "", "Edit"),
     command("palette.commands", "Command Palette…", "mod+shift+p", "View"),
     command("view.write", "Editor Only", "mod+1", "View"),
     command("view.preview", "Preview Beside", "mod+2", "View"),
@@ -36,6 +43,7 @@ pub const COMMANDS: &[Command] = &[
     command("focus.on", "Enter Focus Mode", "", ""),
     command("focus.off", "Leave Focus Mode", "", ""),
     command("sidebar.toggle", "Show or Hide Sidebar", "mod+backslash", "View"),
+    command("view.marks", "Show or Hide Markdown Marks", "", "View"),
     command("text.bigger", "Bigger Text", "mod+equal", "View"),
     command("text.smaller", "Smaller Text", "mod+minus", "View"),
     command("text.reset", "Actual Size", "mod+0", "View"),
@@ -44,11 +52,18 @@ pub const COMMANDS: &[Command] = &[
     command("format.italic", "Italic", "mod+i", "Format"),
     command("format.code", "Code", "mod+e", "Format"),
     command("format.link", "Link", "mod+k", "Format"),
+    command("review.next", "Next Suggestion or Note", "mod+alt+down", "Review"),
+    command("review.previous", "Previous Suggestion or Note", "mod+alt+up", "Review"),
+    command("review.accept", "Accept Suggestion", "mod+enter", "Review"),
+    command("review.reject", "Reject Suggestion", "mod+shift+backspace", "Review"),
+    command("review.accept-all", "Accept All Suggestions", "", "Review"),
+    command("review.reject-all", "Reject All Suggestions", "", "Review"),
+    command("note.add", "Add Note", "mod+shift+m", "Review"),
     command("site.reload", "Reload Page", "mod+r", "Site"),
     command("site.browser", "Open Page in Browser", "mod+shift+b", "Site"),
     command("site.start", "Start Dev Server", "", "Site"),
     command("site.stop", "Stop Dev Server", "", "Site"),
-    command("app.quit", "Quit Margin", "mod+q", ""),
+    command("app.quit", "Quit Akapit", "mod+q", ""),
 ];
 
 pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
@@ -85,6 +100,24 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
             }
             s.open(&file, tx)?;
         }
+        "edit.undo" => s.undo(false, tx),
+        "edit.redo" => s.undo(true, tx),
+        "find.open" => s.open_find(false, tx),
+        "find.replace" => s.open_find(true, tx),
+        "find.next" => s.find_step(true, tx),
+        "find.previous" => s.find_step(false, tx),
+        "spell.toggle" => {
+            s.set_spellcheck(!s.session.spellcheck);
+            s.show_toast(if s.session.spellcheck { "Spelling is checked as you type" } else { "Spelling is not checked" }, tx);
+        }
+        "view.marks" => s.toggle_marks(tx),
+        "review.next" => s.review_step(true, tx),
+        "review.previous" => s.review_step(false, tx),
+        "review.accept" => s.settle_at_caret(true, tx),
+        "review.reject" => s.settle_at_caret(false, tx),
+        "review.accept-all" => s.settle_suggestions(true, true, tx),
+        "review.reject-all" => s.settle_suggestions(false, true, tx),
+        "note.add" => s.start_note(tx),
         "view.write" => s.set_view(ViewMode::Write, tx),
         "view.preview" => s.set_view(ViewMode::Preview, tx),
         "view.site" => s.set_view(ViewMode::Site, tx),
@@ -109,12 +142,12 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
         "format.link" => edit(s, tx, |s| s.doc.insert_link()),
         "site.reload" => s.web.reload(),
         "site.browser" => {
-            let url = s.page_url().ok_or("This file is not part of a site. Run `margin init` in the site's folder to set one up.")?;
+            let url = s.page_url().ok_or("This file is not part of a site. Run `akapit init` in the site's folder to set one up.")?;
             tx.open_url(&url).map_err(|e| e.to_string())?;
         }
         "site.start" => {
             if s.site.is_none() {
-                return Err(s.site_error.clone().unwrap_or_else(|| "This file is not part of a site. Run `margin init` in the site's folder to set one up.".into()));
+                return Err(s.site_error.clone().unwrap_or_else(|| "This file is not part of a site. Run `akapit init` in the site's folder to set one up.".into()));
             }
             s.ensure_server();
         }
@@ -123,7 +156,7 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
             s.release_waiters();
             tx.quit();
         }
-        _ => return Err(format!("No command named {id}. `margin commands` lists them.")),
+        _ => return Err(format!("No command named {id}. `akapit commands` lists them.")),
     }
     Ok(())
 }
@@ -150,8 +183,23 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette.is_some() {
         return palette_key(s, ev, tx);
     }
-    if ev.key == Key::Escape && ev.mods.is_empty() && s.focus_mode {
-        s.set_focus_mode(false, tx);
+    // Escape closes the innermost thing that is open.
+    if ev.key == Key::Escape && ev.mods.is_empty() {
+        if s.note_draft.is_some() {
+            s.finish_note(false, tx);
+        } else if s.find.is_some() {
+            s.close_find(tx);
+        } else if s.focus_mode {
+            s.set_focus_mode(false, tx);
+        } else {
+            return false;
+        }
+        return true;
+    }
+    // The text and the properties share one history, so undo is the document's, not the field's.
+    let in_document = tx.focused().is_some_and(|key| key == "editor" || key.starts_with("prop"));
+    if in_document && ev.is_command('z') && !ev.mods.alt && !ev.mods.ctrl {
+        s.undo(ev.mods.shift, tx);
         return true;
     }
     let Some((_, id)) = chords().iter().find(|(chord, _)| chord.matches_tx(ev, tx)) else { return false };
@@ -179,6 +227,29 @@ fn palette_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Return in the find field goes to the next match, and with Shift to the previous. In the
+/// replace field it replaces the match and goes on.
+pub fn find_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Enter {
+        return false;
+    }
+    if tx.focused() == Some("find-with") {
+        s.find_replace(false, tx);
+    } else {
+        s.find_step(!ev.mods.shift, tx);
+    }
+    true
+}
+
+/// Return in the note field keeps the note. Shift and Return starts a new line in it.
+pub fn note_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let keep = ev.key == Key::Enter && ev.mods.is_empty();
+    if keep {
+        s.finish_note(true, tx);
+    }
+    keep
 }
 
 /// Return in a property's field goes on to the next one, as Tab does.

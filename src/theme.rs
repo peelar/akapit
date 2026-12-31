@@ -39,7 +39,7 @@ struct ThemeFile {
 }
 
 pub struct Theme {
-    /// The file name without `.toml`: what `margin theme <id>` takes.
+    /// The file name without `.toml`: what `akapit theme <id>` takes.
     pub id: String,
     pub name: String,
     pub dark: bool,
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn user_themes_add_to_and_replace_built_ins_and_bad_ones_are_reported() {
-        let dir = std::env::temp_dir().join(format!("margin-themes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("akapit-themes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Sepia.toml"), "name = \"Sepia\"\nbackground = \"#f4ecd8\"\ntext = \"#433422\"\naccent = \"#b5651d\"\n").unwrap();
         std::fs::write(dir.join("chalk.toml"), "name = \"My Chalk\"\nbackground = \"#fafafa\"\ntext = \"#111111\"\naccent = \"#d00000\"\n").unwrap();

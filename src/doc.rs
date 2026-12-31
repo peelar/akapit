@@ -8,6 +8,21 @@ use rune::TextEdit;
 use crate::front::{self, FrontMatter};
 use crate::md::{self, Scan};
 use crate::props::Props;
+use crate::review::{self, Item, Kind, Review};
+
+/// One step of the document's history, newest last. The text field keeps the body's own steps;
+/// this says in which order they and the changes to the properties were made, so one undo
+/// takes back the last change wherever it was.
+enum Step {
+    Body,
+    /// The front matter as it read before a property changed.
+    Props(String),
+    /// A change to the body made by accepting this suggestion. Undoing it brings the suggestion
+    /// back.
+    Accepted(Item),
+}
+
+const HISTORY_KEPT: usize = 500;
 
 pub struct Doc {
     /// `None` for a scratch buffer that has no file yet.
@@ -28,6 +43,18 @@ pub struct Doc {
     /// The part of the body an outside edit (an agent, another editor) just replaced, shown
     /// highlighted for a moment.
     pub touched: Option<Range<usize>>,
+    /// Suggestions and notes about passages of the body.
+    pub review: Review,
+    /// The body the review's passages were last matched to.
+    mapped: String,
+    history: Vec<Step>,
+    future: Vec<Step>,
+    /// The text field's undo step and the front matter that `history` last saw.
+    body_step: u64,
+    props_seen: String,
+    /// The property being typed in, so a run of keystrokes in one field is one step.
+    typing: Option<usize>,
+    typed_in: Option<usize>,
 }
 
 impl Doc {
@@ -43,7 +70,27 @@ impl Doc {
         let mut edit = TextEdit::new(body);
         edit.set_caret(0);
         let revision = edit.content_revision();
-        Doc { path, props, edit, scan, front, scanned: revision, front_read: 0, saved: revision, conflict: None, touched: None }
+        let (body_step, props_seen) = (edit.history_group_id(), props.text());
+        Doc {
+            path,
+            props,
+            edit,
+            scan,
+            front,
+            scanned: revision,
+            front_read: 0,
+            saved: revision,
+            conflict: None,
+            touched: None,
+            review: Review::default(),
+            mapped: String::new(),
+            history: Vec::new(),
+            future: Vec::new(),
+            body_step,
+            props_seen,
+            typing: None,
+            typed_in: None,
+        }
     }
 
     /// The whole file: front matter, then body.
@@ -69,13 +116,212 @@ impl Doc {
     pub fn refresh(&mut self) {
         let revision = self.edit.content_revision();
         if revision != self.scanned {
+            if !self.review.items.is_empty() {
+                let (start, old_end, new_end) = changed_span(&self.mapped, &self.edit.text);
+                self.review.follow(start, &self.mapped[start..old_end], &self.edit.text[start..new_end]);
+                self.mapped.clone_from(&self.edit.text);
+            }
             self.scan = md::scan(&self.edit.text);
             self.scanned = revision;
         }
-        if self.props.revision != self.front_read {
-            self.front = front::parse(&self.props.text());
-            self.front_read = self.props.revision;
+        let step = self.edit.history_group_id();
+        if step != self.body_step {
+            self.body_step = step;
+            self.typed_in = None;
+            self.record(Step::Body);
         }
+        if self.props.revision != self.front_read {
+            let now = self.props.text();
+            self.front = front::parse(&now);
+            self.front_read = self.props.revision;
+            if now != self.props_seen {
+                let typing = self.typing.take();
+                let same_field = typing.is_some() && typing == self.typed_in && matches!(self.history.last(), Some(Step::Props(_)));
+                let before = std::mem::replace(&mut self.props_seen, now);
+                if same_field {
+                    self.future.clear();
+                } else {
+                    self.record(Step::Props(before));
+                }
+                self.typed_in = typing;
+            }
+        }
+    }
+
+    fn record(&mut self, step: Step) {
+        self.history.push(step);
+        let extra = self.history.len().saturating_sub(HISTORY_KEPT);
+        self.history.drain(..extra);
+        self.future.clear();
+    }
+
+    /// Says that the change about to be read by [`Doc::refresh`] was typed in the field of
+    /// property `index`.
+    pub fn typed_in_property(&mut self, index: usize) {
+        self.typing = Some(index);
+    }
+
+    /// Takes back the last change, in the body or in the properties. Returns whether there was
+    /// one.
+    pub fn undo(&mut self) -> bool {
+        self.refresh();
+        let mut reopened = None;
+        let undone = loop {
+            match self.history.pop() {
+                None => break false,
+                // The field forgets its oldest steps; one of those has nothing left to undo.
+                Some(Step::Body | Step::Accepted(_)) if self.edit.history_len().0 == 0 => {}
+                Some(Step::Body) => {
+                    self.edit.undo();
+                    self.future.push(Step::Body);
+                    break true;
+                }
+                Some(Step::Accepted(item)) => {
+                    self.edit.undo();
+                    reopened = Some(item.clone());
+                    self.future.push(Step::Accepted(item));
+                    break true;
+                }
+                Some(Step::Props(before)) => {
+                    self.future.push(Step::Props(self.props.text()));
+                    self.restore_props(&before);
+                    break true;
+                }
+            }
+        };
+        self.settle_history();
+        if let Some(item) = reopened {
+            // The body reads as it did when the suggestion was accepted, so its passage is
+            // where it was.
+            self.mapped.clone_from(&self.edit.text);
+            self.review.reopen(item);
+        }
+        undone
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.refresh();
+        let redone = match self.future.pop() {
+            None => false,
+            Some(Step::Body) => {
+                self.edit.redo();
+                self.history.push(Step::Body);
+                true
+            }
+            Some(Step::Accepted(item)) => {
+                // Closed first, so the edit does not count as deleting its passage.
+                self.review.close(item.id, "accepted");
+                self.edit.redo();
+                self.history.push(Step::Accepted(item));
+                true
+            }
+            Some(Step::Props(after)) => {
+                self.history.push(Step::Props(self.props.text()));
+                self.restore_props(&after);
+                true
+            }
+        };
+        self.settle_history();
+        redone
+    }
+
+    fn restore_props(&mut self, front_text: &str) {
+        let revision = self.props.revision + 1;
+        self.props = Props::parse(front_text);
+        self.props.revision = revision;
+        self.props_seen = front_text.to_string();
+    }
+
+    /// Reads the text again after an undo or redo, without counting it as a new step.
+    fn settle_history(&mut self) {
+        self.body_step = self.edit.history_group_id();
+        self.typed_in = None;
+        let future = std::mem::take(&mut self.future);
+        self.refresh();
+        self.future = future;
+    }
+
+    // ------------------------------------------------------------------ review
+
+    /// Takes over the suggestions and notes stored for this document.
+    pub fn set_review(&mut self, review: Review) {
+        self.review = review;
+        self.mapped.clone_from(&self.edit.text);
+    }
+
+    /// The one place `passage` occurs in the body.
+    pub fn find_passage(&self, passage: &str) -> Result<Range<usize>, String> {
+        let mut found = self.edit.text.match_indices(passage).map(|(at, _)| at);
+        match (found.next().filter(|_| !passage.is_empty()), found.next()) {
+            (Some(at), None) => Ok(at..at + passage.len()),
+            (None, _) => Err("That passage is not in the text. Quote it exactly as `akapit text` prints it.".into()),
+            (Some(_), Some(_)) => Err("That passage is in the text more than once. Quote more of the text around it.".into()),
+        }
+    }
+
+    /// The paragraph that holds 1-based line `line` of the file, or the line itself when it is
+    /// blank.
+    pub fn block_at_line(&self, line: usize) -> Range<usize> {
+        let in_body = line.saturating_sub(1).saturating_sub(self.props.line_count());
+        let at = self.scan.lines.get(in_body.min(self.scan.lines.len().saturating_sub(1))).map_or(0, |l| l.range.start);
+        self.scan.block_at(at).cloned().unwrap_or(at..at)
+    }
+
+    /// The selection, or the caret's paragraph when nothing is selected: what a note is about
+    /// when nobody says.
+    pub fn passage_at_caret(&self) -> Range<usize> {
+        let (start, end) = self.edit.range();
+        if start != end {
+            return start..end;
+        }
+        self.scan.block_at(start).cloned().unwrap_or(start..start)
+    }
+
+    /// 1-based line of the file that holds byte `at` of the body.
+    pub fn line_of(&self, at: usize) -> usize {
+        self.props.line_count() + self.scan.line_at(at) + 1
+    }
+
+    /// Proposes that `range` of the body read `new` instead, as one suggestion for each change
+    /// that takes. Returns their ids; none when the text already reads that way.
+    pub fn suggest(&mut self, range: Range<usize>, new: &str, from: &str, why: &str) -> Vec<u32> {
+        self.refresh();
+        self.mapped.clone_from(&self.edit.text);
+        let body = &self.edit.text;
+        let found = review::changes(&body[range.clone()], new);
+        found.into_iter().map(|change| self.review.add(Kind::Suggestion { new: change.new }, from, range.start + change.range.start..range.start + change.range.end, body, why)).collect()
+    }
+
+    pub fn note(&mut self, range: Range<usize>, from: &str, text: &str) -> u32 {
+        self.refresh();
+        self.mapped.clone_from(&self.edit.text);
+        self.review.add(Kind::Note, from, range, &self.edit.text, text)
+    }
+
+    /// Accepts or dismisses a suggestion or note, and says what became of it. Accepting a
+    /// suggestion makes its change, as one undo step.
+    pub fn settle(&mut self, id: u32, accept: bool) -> Option<&'static str> {
+        self.refresh();
+        let item = self.review.get(id)?.clone();
+        let outcome = match (item.suggestion(), accept) {
+            (Some(new), true) => {
+                self.edit.undo_group(|edit| {
+                    edit.set_selection(item.start, item.end);
+                    edit.insert(new);
+                });
+                "accepted"
+            }
+            (Some(_), false) => "rejected",
+            (None, _) => "resolved",
+        };
+        // Closed first, so the edit does not count as deleting its passage.
+        self.review.close(id, outcome);
+        let steps = self.history.len();
+        self.refresh();
+        if outcome == "accepted" && self.history.len() > steps {
+            *self.history.last_mut()? = Step::Accepted(item);
+        }
+        Some(outcome)
     }
 
     /// The front matter title, else the first heading, else the file name.
@@ -507,6 +753,107 @@ mod tests {
         let mut prose = with_selection("word|");
         prose.indent(false);
         assert_eq!(marked(&prose), "word    |");
+    }
+
+    #[test]
+    fn undo_takes_back_the_last_change_whether_it_was_in_the_body_or_a_property() {
+        let mut post = doc("---\ntitle: Hello\ndraft: true\n---\n\nBody.\n");
+        let original = post.text();
+        // A body edit, a run of typing in the title, a toggle, then another body edit.
+        post.edit.undo_group(|edit| {
+            edit.set_caret(5);
+            edit.insert(" One.");
+        });
+        post.refresh();
+        for typed in ["Hello t", "Hello th", "Hello there"] {
+            post.props.rows[0].edit = TextEdit::new(typed);
+            post.props.revision += 1;
+            post.typed_in_property(0);
+            post.refresh();
+        }
+        post.props.toggle(1);
+        post.refresh();
+        post.edit.undo_group(|edit| {
+            edit.set_caret(10);
+            edit.insert(" Two.");
+        });
+        post.refresh();
+        let last = post.text();
+        assert_eq!(last, "---\ntitle: Hello there\ndraft: false\n---\n\nBody. One. Two.\n");
+
+        let mut seen = Vec::new();
+        while post.undo() {
+            seen.push(post.text());
+        }
+        assert_eq!(
+            seen,
+            [
+                "---\ntitle: Hello there\ndraft: false\n---\n\nBody. One.\n",
+                "---\ntitle: Hello there\ndraft: true\n---\n\nBody. One.\n",
+                "---\ntitle: Hello\ndraft: true\n---\n\nBody. One.\n",
+                original.as_str(),
+            ],
+            "the typing in one field is one step"
+        );
+        assert_eq!((post.front.draft, post.title()), (true, "Hello".to_string()), "the properties are read again after an undo");
+
+        while post.redo() {}
+        assert_eq!(post.text(), last);
+        assert!(post.undo() && post.undo());
+        post.props.toggle(1);
+        post.refresh();
+        assert!(!post.redo(), "a new change leaves nothing to redo");
+    }
+
+    #[test]
+    fn a_rewrite_becomes_suggestions_that_are_accepted_or_rejected_one_by_one() {
+        let mut post = doc("---\ntitle: Hello\n---\n\nThe quick brown fox.\n\nIt jumps over the lazy dog.\n");
+        let whole = 0..post.body().len();
+        let ids = post.suggest(whole, "The quick red fox.\n\nIt leaps over the lazy dog.\n", "agent", "livelier");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(post.review.items.iter().map(|i| (&post.body()[i.range()], i.suggestion().unwrap(), post.line_of(i.start))).collect::<Vec<_>>(), [("brown", "red", 5), ("jumps", "leaps", 7)]);
+        assert!(!post.dirty(), "a suggestion does not change the text");
+        assert!(post.suggest(0..post.body().len(), &post.body().to_string(), "agent", "").is_empty());
+
+        // Typing above the passages leaves the suggestions on their words.
+        post.edit.set_caret(0);
+        post.edit.insert("Once: ");
+        assert_eq!(post.settle(ids[1], true), Some("accepted"));
+        assert_eq!(post.body(), "Once: The quick brown fox.\n\nIt leaps over the lazy dog.\n");
+        assert_eq!(post.settle(ids[0], false), Some("rejected"));
+        assert_eq!(post.body(), "Once: The quick brown fox.\n\nIt leaps over the lazy dog.\n");
+        assert_eq!(post.settle(ids[0], true), None);
+        assert!(post.review.items.is_empty());
+        assert_eq!(post.review.closed.iter().map(|c| c.outcome.as_str()).collect::<Vec<_>>(), ["accepted", "rejected"]);
+
+        assert!(post.undo());
+        assert_eq!(post.body(), "Once: The quick brown fox.\n\nIt jumps over the lazy dog.\n", "accepting is one undo step");
+        assert_eq!(post.review.items.iter().map(|i| (i.id, &post.body()[i.range()])).collect::<Vec<_>>(), [(ids[1], "jumps")], "undoing an accept brings the suggestion back");
+        assert_eq!(post.review.closed.iter().map(|c| c.outcome.as_str()).collect::<Vec<_>>(), ["rejected"]);
+        assert!(post.redo());
+        assert_eq!(post.body(), "Once: The quick brown fox.\n\nIt leaps over the lazy dog.\n");
+        assert!(post.review.items.is_empty());
+        assert_eq!(post.review.closed.last().map(|c| (c.id, c.outcome.as_str())), Some((ids[1], "accepted")));
+        assert!(post.undo() && post.undo(), "the typing before the accept is the step before it");
+        assert_eq!(post.body(), "The quick brown fox.\n\nIt jumps over the lazy dog.\n");
+        assert_eq!(post.review.items.iter().map(|i| &post.body()[i.range()]).collect::<Vec<_>>(), ["jumps"], "the suggestion follows its word");
+    }
+
+    #[test]
+    fn notes_attach_to_a_quoted_passage_a_line_or_the_caret() {
+        let mut post = doc("---\ntitle: Hello\n---\n\nFirst paragraph\nstill the first.\n\nSecond one. Second one.\n");
+        assert_eq!(post.find_passage("still the first"), Ok(16..31));
+        assert!(post.find_passage("Second one.").unwrap_err().contains("more than once"));
+        assert!(post.find_passage("not there").unwrap_err().contains("not in the text"));
+        assert!(post.find_passage("").is_err());
+        assert_eq!(&post.body()[post.block_at_line(6)], "First paragraph\nstill the first.");
+        post.edit.set_caret(post.body().find("Second").unwrap() + 3);
+        assert_eq!(&post.body()[post.passage_at_caret()], "Second one. Second one.");
+        post.edit.set_selection(0, 5);
+        assert_eq!(&post.body()[post.passage_at_caret()], "First");
+
+        let id = post.note(0..5, review::WRITER, "Stronger opening?");
+        assert_eq!(post.settle(id, false), Some("resolved"));
     }
 
     #[test]

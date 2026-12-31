@@ -75,9 +75,20 @@ pub struct Heading {
     pub at: usize,
 }
 
+/// Markup a reader does not need to see: the `**` around bold text, a heading's `#`, a link's
+/// address. It can be hidden while the caret is outside `scope`, the whole of what it marks.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Hide {
+    pub range: Range<usize>,
+    pub scope: Range<usize>,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Scan {
     pub runs: Vec<Run>,
+    /// In source order. List bullets, rules and code fences are not among them: without those
+    /// the text would read differently.
+    pub hides: Vec<Hide>,
     pub lines: Vec<Line>,
     /// Paragraph-sized blocks: runs of lines between blank lines. A fenced code block is one
     /// block. Focus mode lights the block that holds the caret.
@@ -97,6 +108,41 @@ impl Scan {
     /// 0-based line index of byte offset `at`.
     pub fn line_at(&self, at: usize) -> usize {
         self.lines.partition_point(|l| l.range.end < at).min(self.lines.len().saturating_sub(1))
+    }
+
+    /// Finds text as a page shows it back in the source `src` this scan was made from: where
+    /// the passage that reads `shown` starts, moved on by as much of it as `before` holds.
+    /// Only letters and digits are compared, because a page sets quotes, dashes and markup
+    /// differently than the source spells them.
+    pub fn locate(&self, src: &str, shown: &str, before: &str) -> Option<usize> {
+        let fold = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
+        // The letters and digits a reader sees, each with where it is in the source.
+        let mut letters: Vec<(char, usize)> = Vec::new();
+        let mut runs = self.runs.iter().peekable();
+        for (at, c) in src.char_indices() {
+            while runs.peek().is_some_and(|run| run.range.end <= at) {
+                runs.next();
+            }
+            let markup = runs.peek().is_some_and(|run| run.range.start <= at && (run.style.has(Style::MARKER) || run.style.has(Style::META)));
+            if !markup && c.is_alphanumeric() {
+                letters.extend(c.to_lowercase().map(|lower| (lower, at)));
+            }
+        }
+        let shown = fold(shown);
+        let starts_at = |needle: &[char]| (!needle.is_empty() && needle.len() <= letters.len()).then(|| (0..=letters.len() - needle.len()).find(|&i| letters[i..i + needle.len()].iter().map(|(c, _)| c).eq(needle))).flatten();
+        // A page may add to a paragraph (a footnote mark, a component), so its start is enough.
+        let (first, whole) = match starts_at(&shown) {
+            Some(first) => (first, true),
+            None => (starts_at(&shown[..shown.len().min(24)])?, false),
+        };
+        let into = fold(before).len();
+        // Past the last letter of the passage is its end, not the start of the next one.
+        let last = if whole { first + shown.len() - 1 } else { letters.len() - 1 };
+        let mut at = if first + into <= last { letters[first + into].1 } else { letters[last].1 + 1 };
+        while !src.is_char_boundary(at) {
+            at += 1;
+        }
+        Some(at)
     }
 
     /// The headings above offset `at`, outermost first: the section the caret is in.
@@ -161,8 +207,11 @@ pub fn scan(src: &str) -> Scan {
                 let hashes = at..at + level as usize;
                 push(&mut out.runs, hashes.clone(), Style::HEADING.with(Style::MARKER), level);
                 let body = trim_closing_hashes(src, hashes.end..end);
-                inline(src, hashes.end..body.end, Style::HEADING, level, &mut out.runs);
+                let spaces = src[hashes.end..body.end].len() - src[hashes.end..body.end].trim_start().len();
+                hide(&mut out.hides, hashes.start..hashes.end + spaces, range.clone());
+                inline(src, hashes.end..body.end, Style::HEADING, level, &mut out.runs, &mut out.hides);
                 push(&mut out.runs, body.end..end, Style::HEADING.with(Style::MARKER), level);
+                hide(&mut out.hides, body.end..end, range.clone());
                 out.headings.push(Heading { level, title: src[body.clone()].trim().to_string(), at: start });
                 out.lines.push(Line { range, kind: LineKind::Heading(level) });
                 continue;
@@ -178,17 +227,18 @@ pub fn scan(src: &str) -> Scan {
                 while src[cursor..end].starts_with('>') {
                     let after = cursor + 1 + usize::from(src[cursor + 1..end].starts_with(' '));
                     push(&mut out.runs, cursor..after, Style::QUOTE.with(Style::MARKER), 0);
+                    hide(&mut out.hides, cursor..after, range.clone());
                     cursor = after;
                 }
                 let cursor = list_marker(src, cursor..end, Style::QUOTE, &mut out.runs);
-                inline(src, cursor..end, Style::QUOTE, 0, &mut out.runs);
+                inline(src, cursor..end, Style::QUOTE, 0, &mut out.runs, &mut out.hides);
                 out.lines.push(Line { range, kind: LineKind::Quote });
                 continue;
             }
         }
 
         let cursor = list_marker(src, at..end, Style::NONE, &mut out.runs);
-        inline(src, cursor..end, Style::NONE, 0, &mut out.runs);
+        inline(src, cursor..end, Style::NONE, 0, &mut out.runs, &mut out.hides);
         out.lines.push(Line { range, kind: LineKind::Text });
     }
     close(&mut block, &mut out.blocks);
@@ -210,6 +260,12 @@ fn extend(block: &mut Option<Range<usize>>, line: &Range<usize>) {
 fn close(block: &mut Option<Range<usize>>, blocks: &mut Vec<Range<usize>>) {
     if let Some(b) = block.take() {
         blocks.push(b);
+    }
+}
+
+fn hide(hides: &mut Vec<Hide>, range: Range<usize>, scope: Range<usize>) {
+    if range.start < range.end {
+        hides.push(Hide { range, scope });
     }
 }
 
@@ -303,7 +359,7 @@ fn list_marker(src: &str, range: Range<usize>, base: Style, runs: &mut Vec<Run>)
 }
 
 /// Matches inline syntax inside `range`, which never spans a line break.
-fn inline(src: &str, range: Range<usize>, base: Style, level: u8, runs: &mut Vec<Run>) {
+fn inline(src: &str, range: Range<usize>, base: Style, level: u8, runs: &mut Vec<Run>, hides: &mut Vec<Hide>) {
     let bytes = src.as_bytes();
     let end = range.end;
     let mut plain_from = range.start;
@@ -327,6 +383,8 @@ fn inline(src: &str, range: Range<usize>, base: Style, level: u8, runs: &mut Vec
                         push(runs, i..i + ticks, code.with(Style::MARKER), level);
                         push(runs, i + ticks..close, code, level);
                         push(runs, close..close + ticks, code.with(Style::MARKER), level);
+                        hide(hides, i..i + ticks, i..close + ticks);
+                        hide(hides, close..close + ticks, i..close + ticks);
                         i = close + ticks;
                         plain_from = i;
                     }
@@ -341,10 +399,19 @@ fn inline(src: &str, range: Range<usize>, base: Style, level: u8, runs: &mut Vec
                         flush!(i);
                         let marker = base.with(Style::MARKER);
                         push(runs, i..open + 1, marker, level);
+                        // An image keeps its address in view, and a footnote its brackets:
+                        // without them nothing says what they are.
+                        let plain_link = !link.footnote && open == i;
+                        if plain_link {
+                            hide(hides, i..open + 1, i..link.end);
+                        }
                         if link.footnote {
                             push(runs, open + 1..link.text_end, base.with(Style::LINK), level);
                         } else {
-                            inline(src, open + 1..link.text_end, base.with(Style::LINK), level, runs);
+                            inline(src, open + 1..link.text_end, base.with(Style::LINK), level, runs, hides);
+                        }
+                        if plain_link {
+                            hide(hides, link.text_end..link.end, i..link.end);
                         }
                         push(runs, link.text_end..link.dest.start, marker, level);
                         push(runs, link.dest.clone(), marker.with(Style::URL), level);
@@ -361,6 +428,8 @@ fn inline(src: &str, range: Range<usize>, base: Style, level: u8, runs: &mut Vec
                     push(runs, i..i + 1, base.with(Style::MARKER), level);
                     push(runs, i + 1..close, base.with(Style::LINK), level);
                     push(runs, close..close + 1, base.with(Style::MARKER), level);
+                    hide(hides, i..i + 1, i..close + 1);
+                    hide(hides, close..close + 1, i..close + 1);
                     i = close + 1;
                     plain_from = i;
                 }
@@ -387,8 +456,10 @@ fn inline(src: &str, range: Range<usize>, base: Style, level: u8, runs: &mut Vec
                     (Some(added), Some(close)) => {
                         flush!(i);
                         push(runs, i..i + len, base.with(Style::MARKER), level);
-                        inline(src, i + len..close, base.with(added), level, runs);
+                        hide(hides, i..i + len, i..close + len);
+                        inline(src, i + len..close, base.with(added), level, runs, hides);
                         push(runs, close..close + len, base.with(Style::MARKER), level);
+                        hide(hides, close..close + len, i..close + len);
                         i = close + len;
                         plain_from = i;
                     }
@@ -632,6 +703,50 @@ mod tests {
         assert_eq!(scan.lines[0].kind, LineKind::Quote);
         assert_eq!(scan.lines[5].kind, LineKind::Rule);
         assert_eq!(scan.lines[6].kind, LineKind::Text);
+    }
+
+    #[test]
+    fn markup_that_can_hide_knows_what_it_belongs_to() {
+        let src = "## A **bold** title ##\n\n> Quoted [link](https://x.dev) and `code`.\n\n- item with _emphasis_\n\n![image](a.png) and a note[^1] <https://y.dev>\n\n---\n";
+        let scan = scan(src);
+        let hidden: Vec<(&str, &str)> = scan.hides.iter().map(|h| (&src[h.range.clone()], &src[h.scope.clone()])).collect();
+        assert_eq!(
+            hidden,
+            [
+                ("## ", "## A **bold** title ##"),
+                ("**", "**bold**"),
+                ("**", "**bold**"),
+                (" ##", "## A **bold** title ##"),
+                ("> ", "> Quoted [link](https://x.dev) and `code`."),
+                ("[", "[link](https://x.dev)"),
+                ("](https://x.dev)", "[link](https://x.dev)"),
+                ("`", "`code`"),
+                ("`", "`code`"),
+                ("_", "_emphasis_"),
+                ("_", "_emphasis_"),
+                ("<", "<https://y.dev>"),
+                (">", "<https://y.dev>"),
+            ],
+            "list bullets, images, footnotes and rules stay in view"
+        );
+        assert!(scan.hides.windows(2).all(|pair| pair[0].range.end <= pair[1].range.start), "in order, without overlaps");
+    }
+
+    #[test]
+    fn text_from_the_page_is_found_back_in_the_source() {
+        let src = "# The Title\n\nIt's a **bold** claim, see [the docs](https://docs.dev/the-title) for more.\n\n- first item\n- second “item”\n\nIt's the end.\n";
+        let scan = scan(src);
+        let at = |shown: &str, before: &str| scan.locate(src, shown, before).map(|at| &src[at..]);
+        // Curly quotes, no markup, and the link's address is not part of what was shown.
+        assert!(at("It’s a bold claim, see the docs for more.", "").unwrap().starts_with("It's a **bold**"));
+        assert!(at("It’s a bold claim, see the docs for more.", "It’s a bold claim, see the ").unwrap().starts_with("docs](https"));
+        assert!(at("The Title", "The ").unwrap().starts_with("Title\n"), "the heading, not the address that also spells it");
+        assert!(at("second “item”", "").unwrap().starts_with("second"));
+        assert!(at("first item", "first item").unwrap().starts_with("\n- second"), "past the last letter is the end of the passage, not the next one");
+        assert!(at("It’s the end.", "It’s the end.").unwrap().starts_with(".\n"));
+        assert!(at("It’s a bold claim, see the docs for more.¹ And a component the page added", "").unwrap().starts_with("It's a **bold**"), "the start is enough");
+        assert_eq!(at("Nowhere in the text", ""), None);
+        assert_eq!(at("…", ""), None);
     }
 
     #[test]

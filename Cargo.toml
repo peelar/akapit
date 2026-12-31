@@ -1,5 +1,5 @@
 [package]
-name = "margin"
+name = "akapit"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
@@ -16,7 +16,7 @@ toml = "1.2.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSView", "NSResponder"] }
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSURLRequest", "NSGeometry"] }
-objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKNavigation", "objc2-app-kit", "block2"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKNavigation", "WKScriptMessage", "WKScriptMessageHandler", "WKUserContentController", "WKUserScript", "objc2-app-kit", "block2"] }
 
 [profile.dev]
 debug = "line-tables-only"

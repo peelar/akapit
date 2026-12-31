@@ -1,15 +1,19 @@
 //! The window: a sidebar of files, the editor, and beside it the rendered Markdown or the
 //! site's page. Focus mode strips it down to the text.
 
+use std::ops::Range;
+
 use rune::tok::motion;
-use rune::{Color, Cursor, Cx, El, LineFill, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Cursor, Cx, El, LineFill, LineWidgetHeight, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, row, text, text_input};
 use rune_kit::{Checkbox, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, SegmentedControl};
 
 use crate::commands;
 use crate::disk::{Entry, Section};
+use crate::find::Find;
 use crate::md::{LineKind, Style};
 use crate::props::{Kind, Row};
-use crate::state::{PaletteItem, PaletteMode, ServerStatus, State, ViewMode, reading_minutes};
+use crate::review::Item;
+use crate::state::{PaletteItem, PaletteMode, ServerStatus, State, ViewMode, plural, reading_minutes};
 use crate::theme::{HEADING_SCALE, Theme, Typography};
 use crate::webview::WebPane;
 
@@ -72,7 +76,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         layer.push(toast(&ui, message));
     }
     palette(&ui, &mut layer);
-    rune_kit::root(row().w_full().h_full().fill(theme.bg).child(side).child(main), layer)
+    // The text fields' own menu offers the spelling switch and, where the system has several
+    // dictionaries, the languages to check.
+    let window = row()
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+        .on_spellcheck(s.session.spellcheck, |s: &mut State, on: bool, _: &mut Tx| s.set_spellcheck(on))
+        .on_spellcheck_languages(|s: &mut State, languages: Vec<String>, _: &mut Tx| s.set_spell_languages(languages))
+        .child(side)
+        .child(main);
+    rune_kit::root(window, layer)
 }
 
 /// A bar that folds away in focus mode.
@@ -138,7 +152,15 @@ fn status_bar(ui: &Ui) -> El {
         (Some(_), true) => "Edited",
         (Some(_), false) => "Saved",
     };
-    let facts = format!("{words}  ·  {} min  ·  {line}:{column}  ·  {saved}", reading_minutes(doc.scan.words));
+    let mut facts = format!("{words}  ·  {} min  ·  {line}:{column}  ·  {saved}", reading_minutes(doc.scan.words));
+    let suggestions = doc.review.items.iter().filter(|item| item.suggestion().is_some()).count();
+    let notes = doc.review.items.len() - suggestions;
+    if notes > 0 {
+        facts = format!("{}  ·  {facts}", plural(notes, "note", "notes"));
+    }
+    if suggestions > 0 {
+        facts = format!("{}  ·  {facts}", plural(suggestions, "suggestion", "suggestions"));
+    }
     col().w_full().h(STATUS).child(rule_horizontal(ui)).child(
         row()
             .w_full()
@@ -226,7 +248,7 @@ fn sidebar(ui: &Ui) -> El {
         }
     }
     if s.sections.is_empty() {
-        list = list.child(hint(ui, "Open a file or a folder to see its Markdown here: margin ~/notes"));
+        list = list.child(hint(ui, "Open a file or a folder to see its Markdown here: akapit ~/notes"));
     }
     col()
         .w(SIDEBAR)
@@ -306,25 +328,183 @@ fn editor(ui: &Ui) -> El {
         .placeholder("Start writing…", ui.t.faint)
         .return_inserts_newline(true)
         .wrap_anywhere()
-        .spellcheck(true)
+        .spellcheck(s.session.spellcheck)
         .spellcheck_skip(styling.unspelled)
+        .conceal(styling.hidden)
         .spans(styling.spans)
         .strikes(styling.strikes)
         .line_fills(styling.fills)
-        .text_highlight(TextHighlight::caret(s.doc.edit.focus, Color::TRANSPARENT).key("caret-line"))
+        .text_highlights(styling.highlights)
+        .line_widgets(cards(ui))
         .on_edit(|s: &mut State| &mut s.doc.edit)
         .on_input_change(|s: &mut State, tx: &mut Tx| s.text_changed(tx))
         .on_input_selection(|s: &mut State, tx: &mut Tx| s.caret_moved(tx))
         .on_input_key(commands::editor_key);
-    col()
+    let scroll = col()
         .key("editor-scroll")
         .grow(1.0)
-        .min_w(0.0)
-        .h_full()
+        .min_h(0.0)
+        .w_full()
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
         .child(page.child(field))
-        .scroll_bar(ui.k)
+        .scroll_bar(ui.k);
+    let mut pane = col().key("editor-pane").grow(1.0).min_w(0.0).h_full();
+    if let Some(find) = s.find.as_ref().filter(|_| !s.focus_mode) {
+        pane = pane.child(find_bar(ui, find));
+    }
+    pane.child(scroll)
+}
+
+// -------------------------------------------------------------------- find
+
+/// The bar over the text that finds, and with its second row replaces.
+fn find_bar(ui: &Ui, find: &Find) -> El {
+    let (s, t) = (ui.s, ui.t);
+    let field = |edit: &TextEdit, key: &'static str, label: &'static str| {
+        text_input(edit, FIELD)
+            .key(key)
+            .label(label)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(28.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(t.text.alpha(0.06))
+            .single_line()
+            .color(t.text)
+            .caret(t.accent, t.selection)
+            .placeholder(label, t.faint)
+            .on_input_key(commands::find_key)
+    };
+    let count = match (find.current, find.matches.len()) {
+        (_, 0) if s.find_query.text.is_empty() => String::new(),
+        (_, 0) => "No matches".to_string(),
+        (Some(at), count) => format!("{} of {count}", at + 1),
+        (None, count) => plural(count, "match", "matches"),
+    };
+    let query = field(&s.find_query, "find-field", "Find").on_edit(|s: &mut State| &mut s.find_query).on_input_change(|s: &mut State, tx: &mut Tx| s.find_typed(tx));
+    let mut bar = col().key("find-bar").w_full().max_w(s.settings.width + 2.0 * GUTTER).px(GUTTER).pt(10.0).pb(8.0).gap(6.0).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(query)
+            .child(text(count).key("find-count").font(SMALL).color(t.muted).min_w(64.0))
+            .child(glyph_button(ui, "find-previous", "Previous match", "‹").on_press(|s: &mut State, tx: &mut Tx| s.find_step(false, tx)))
+            .child(glyph_button(ui, "find-next", "Next match", "›").on_press(|s: &mut State, tx: &mut Tx| s.find_step(true, tx)))
+            .child(glyph_button(ui, "find-close", "Close", "×").on_press(|s: &mut State, tx: &mut Tx| s.close_find(tx))),
+    );
+    if find.replacing {
+        let with = field(&s.find_with, "find-with", "Replace with").on_edit(|s: &mut State| &mut s.find_with);
+        bar = bar.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(with)
+                .child(button(ui, "Replace").key("find-replace").on_press(|s: &mut State, tx: &mut Tx| s.find_replace(false, tx)))
+                .child(button(ui, "All").key("find-replace-all").on_press(|s: &mut State, tx: &mut Tx| s.find_replace(true, tx))),
+        );
+    }
+    col().w_full().items_center().child(bar).child(rule_horizontal(ui))
+}
+
+/// A small square button that shows one character.
+fn glyph_button(ui: &Ui, key: &'static str, label: &str, glyph: &str) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .size(24.0, 24.0)
+        .radius(5.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .hover_fill(ui.t.text.alpha(0.1))
+        .child(text(glyph).font(TextStyle::new(16.0, 400.0)).color(ui.t.muted))
+}
+
+// -------------------------------------------------------------------- review
+
+/// A card under each passage that has a suggestion or a note, and the field for a note being
+/// written. Focus mode shows none of them.
+fn cards(ui: &Ui) -> Vec<(usize, LineWidgetHeight, El)> {
+    let s = ui.s;
+    let body = s.doc.body();
+    let mut cards = Vec::new();
+    if s.focus_mode {
+        return cards;
+    }
+    // A card goes under the paragraph its passage ends in, so it does not split the paragraph.
+    // A passage that ends in line breaks ends in the paragraph before them.
+    let under = |range: &Range<usize>| {
+        let end = range.start + body[range.clone()].trim_end_matches(['\n', '\r']).len();
+        s.doc.scan.block_at(end).map_or(end, |block| block.end)
+    };
+    for item in &s.doc.review.items {
+        if let Some(passage) = body.get(item.range()) {
+            cards.push((under(&item.range()), LineWidgetHeight::Auto, review_card(ui, item, passage)));
+        }
+    }
+    if let Some(range) = s.note_draft.as_ref().filter(|range| body.get((*range).clone()).is_some()) {
+        cards.push((under(range), LineWidgetHeight::Auto, note_field(ui)));
+    }
+    cards
+}
+
+fn card(ui: &Ui, key: String, dot: Color, content: El) -> El {
+    let frame = row().w_full().gap(10.0).px(12.0).py(10.0).radius(8.0).fill(ui.t.text.alpha(0.05)).child(el().size(7.0, 7.0).radius(3.5).mt(6.0).fill(dot)).child(content);
+    el().key(key).w_full().py(8.0).child(frame)
+}
+
+fn review_card(ui: &Ui, item: &Item, passage: &str) -> El {
+    let t = ui.t;
+    let id = item.id;
+    let who = if item.by_writer() { "You" } else { item.from.as_str() };
+    let (dot, what) = match item.suggestion() {
+        Some(_) if passage.is_empty() => (ui.k.c.success.fg, "suggests adding"),
+        Some("") => (ui.k.c.danger.fg, "suggests removing this"),
+        Some(_) => (ui.k.c.success.fg, "suggests"),
+        None => (t.accent, "notes"),
+    };
+    let settle = |label: &str, key: &str, accept: bool| {
+        button(ui, label).key(format!("{key}:{id}")).on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Err(error) = s.settle(id, accept, true, tx) {
+                s.show_toast(error, tx);
+            }
+        })
+    };
+    let mut head = row().w_full().items_center().gap(6.0).child(text(who).font(TextStyle::new(12.5, 650.0)).color(t.text)).child(text(what).font(LABEL).color(t.muted)).child(el().grow(1.0));
+    head = match item.suggestion() {
+        Some(_) => head.child(settle("Accept", "review-accept", true)).child(settle("Reject", "review-reject", false)),
+        None => head.child(settle("Resolve", "review-resolve", false)),
+    };
+    let mut content = col().grow(1.0).min_w(0.0).gap(6.0).child(head);
+    if let Some(new) = item.suggestion().filter(|new| !new.trim().is_empty()) {
+        content = content.child(text(new.trim_matches('\n')).font(ui.t.body(&ui.type_)).color(t.text).wrap());
+    }
+    if !item.text.is_empty() {
+        let style = if item.suggestion().is_some() { LABEL.lh(18.0) } else { FIELD };
+        content = content.child(text(item.text.as_str()).font(style).color(if item.suggestion().is_some() { t.muted } else { t.text }).wrap());
+    }
+    card(ui, format!("review:{id}"), dot, content)
+}
+
+/// The card a note is typed into.
+fn note_field(ui: &Ui) -> El {
+    let t = ui.t;
+    let field = text_input(&ui.s.note_text, FIELD)
+        .key("note-field")
+        .label("Note")
+        .w_full()
+        .wrap_anywhere()
+        .color(t.text)
+        .caret(t.accent, t.selection)
+        .placeholder("A note on this passage. Return keeps it, Escape drops it.", t.faint)
+        .on_edit(|s: &mut State| &mut s.note_text)
+        .on_input_key(commands::note_key);
+    card(ui, "note-draft".to_string(), t.accent, col().grow(1.0).min_w(0.0).child(field))
 }
 
 // -------------------------------------------------------------------- properties
@@ -364,7 +544,7 @@ fn property(ui: &Ui, index: usize, prop: &Row) -> El {
             .caret(t.accent, t.selection)
             .placeholder("Empty", t.faint)
             .on_edit(move |s: &mut State| s.doc.props.field(index))
-            .on_input_change(|s: &mut State, tx: &mut Tx| s.props_changed(tx))
+            .on_input_change(move |s: &mut State, tx: &mut Tx| s.props_changed(index, tx))
             .on_input_key(commands::property_key)
     };
     let value = match prop.kind {
@@ -412,8 +592,11 @@ struct Styling {
     spans: Vec<Span>,
     strikes: Vec<(usize, usize, Option<Color>)>,
     fills: Vec<LineFill>,
+    highlights: Vec<TextHighlight>,
     /// Code, addresses and markup, which a spellchecker should leave alone.
-    unspelled: Vec<std::ops::Range<usize>>,
+    unspelled: Vec<Range<usize>>,
+    /// Markup away from the caret, which is not drawn.
+    hidden: Vec<Range<usize>>,
 }
 
 /// Turns what the scanner found into paint: sizes and weights for headings and emphasis, quiet
@@ -422,7 +605,14 @@ fn styling(ui: &Ui) -> Styling {
     let (s, t) = (ui.s, ui.t);
     let doc = &s.doc;
     let size = ui.type_.size;
-    let mut out = Styling { spans: Vec::with_capacity(doc.scan.runs.len() + 2), strikes: Vec::new(), fills: Vec::new(), unspelled: Vec::new() };
+    let mut out = Styling { spans: Vec::with_capacity(doc.scan.runs.len() + 2), strikes: Vec::new(), fills: Vec::new(), highlights: Vec::new(), unspelled: Vec::new(), hidden: Vec::new() };
+    // The marker the editor scrolls to when it brings the caret into view.
+    out.highlights.push(TextHighlight::caret(doc.edit.focus, Color::TRANSPARENT).key("caret-line"));
+    if s.session.hide_marks {
+        // Markup shows while the caret or the selection touches what it marks.
+        let (from, to) = doc.edit.range();
+        out.hidden.extend(doc.scan.hides.iter().filter(|hide| to < hide.scope.start || hide.scope.end < from).map(|hide| hide.range.clone()));
+    }
 
     for run in &doc.scan.runs {
         let style = run.style;
@@ -501,6 +691,33 @@ fn styling(ui: &Ui) -> Styling {
     if let Some(touched) = &doc.touched {
         out.fills.push(LineFill::new(touched.start, touched.end).bg(t.accent.alpha(0.16)).radius(6.0).outset(10.0, 2.0));
     }
+    if s.focus_mode {
+        return out;
+    }
+
+    // What a suggestion would replace is struck through; what a note is about is marked.
+    for item in doc.review.items.iter().filter(|item| doc.body().get(item.range()).is_some()) {
+        let range = item.range();
+        match item.suggestion() {
+            Some(_) if range.is_empty() => out.highlights.push(TextHighlight::caret(range.start, ui.k.c.success.fg)),
+            Some(_) => {
+                out.strikes.push((range.start, range.end, Some(ui.k.c.danger.fg)));
+                out.highlights.push(TextHighlight::new(range, ui.k.c.danger.fg.alpha(0.13)));
+            }
+            None if range.is_empty() => {}
+            None => out.highlights.push(TextHighlight::new(range, t.accent.alpha(0.16))),
+        }
+    }
+    if let Some(range) = s.note_draft.as_ref().filter(|range| !range.is_empty() && doc.body().get((*range).clone()).is_some()) {
+        out.highlights.push(TextHighlight::new(range.clone(), t.accent.alpha(0.16)));
+    }
+    if let Some(find) = &s.find {
+        for (index, found) in find.matches.iter().enumerate() {
+            let current = find.current == Some(index);
+            let mark = TextHighlight::new(found.clone(), t.accent.alpha(if current { 0.5 } else { 0.2 }));
+            out.highlights.push(if current { mark.key("find-current") } else { mark });
+        }
+    }
     out
 }
 
@@ -540,8 +757,8 @@ fn preview(ui: &Ui) -> El {
 fn site(ui: &Ui) -> El {
     let s = ui.s;
     let Some(site) = &s.site else {
-        let why = s.site_error.clone().unwrap_or_else(|| "This file is not part of a site. A site is a folder with a margin.toml that says how to start its dev server and where each file's page lives.".into());
-        return pane("site-pane").child(message(ui, "No site here", &why, Some("Run `margin init` in the site's folder to create one."), None));
+        let why = s.site_error.clone().unwrap_or_else(|| "This file is not part of a site. A site is a folder with an akapit.toml that says how to start its dev server and where each file's page lives.".into());
+        return pane("site-pane").child(message(ui, "No site here", &why, Some("Run `akapit init` in the site's folder to create one."), None));
     };
     let url = s.page_url().unwrap_or_default();
     let body = match &s.server_status {

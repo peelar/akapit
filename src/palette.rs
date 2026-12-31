@@ -76,7 +76,7 @@ impl State {
     }
 
     /// Things to do: the commands a menu or a shortcut offers, except the ones that open this
-    /// list, and the themes. The rest are variants for the command line (`margin focus on`).
+    /// list, and the themes. The rest are variants for the command line (`akapit focus on`).
     fn command_items(&self) -> Vec<PaletteItem> {
         let mut items: Vec<PaletteItem> = COMMANDS
             .iter()
