@@ -11,6 +11,12 @@ use crate::ipc::{self, Request, Target};
 use crate::site;
 use crate::state::{Launch, ViewMode};
 
+/// A release is built with its own version (`package.sh`), any other build has the manifest's.
+const VERSION: &str = match option_env!("AKAPIT_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub const HELP: &str = "\
 Akapit: a Markdown editor for writing posts, driven from the window or from here.
 
@@ -90,7 +96,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Invocation {
     };
     match first {
         "help" | "--help" | "-h" => Invocation::Print(HELP.into()),
-        "--version" | "-V" => Invocation::Print(format!("akapit {}\n", env!("CARGO_PKG_VERSION"))),
+        "--version" | "-V" => Invocation::Print(format!("akapit {VERSION}\n")),
         "open" => {
             let (flags, paths) = split_flags(rest, &["--line"]);
             let line = match flag_value(&flags, "--line").map(str::parse::<usize>) {

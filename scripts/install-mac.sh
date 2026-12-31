@@ -1,64 +1,83 @@
 #!/bin/sh
-# Builds Akapit and installs it on macOS: Akapit.app in ~/Applications and the `akapit` command
-# in ~/.local/bin. Set AKAPIT_APP_DIR or AKAPIT_BIN_DIR to put them elsewhere.
+# Installs Akapit on macOS from the latest GitHub release. Run it again to update:
+#
+#   curl -fsSL https://github.com/peelar/akapit/releases/latest/download/install-mac.sh | sh
+#
+# It puts Akapit.app in ~/Applications and the `akapit` command in ~/.local/bin. Set
+# AKAPIT_APP_DIR or AKAPIT_BIN_DIR to put them elsewhere. The app is ad-hoc signed (no Apple
+# Developer ID), which macOS opens because curl does not quarantine what it downloads.
+#
+#   sh install-mac.sh --uninstall     removes both; ~/.config/akapit stays
+#   sh install-mac.sh --app <path>    installs a local build instead (package.sh uses this)
 set -eu
-cd "$(dirname "$0")/.."
 
-cargo build --release
-binary="${CARGO_TARGET_DIR:-target}/release/akapit"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-app="${AKAPIT_APP_DIR:-$HOME/Applications}/Akapit.app"
-bin="${AKAPIT_BIN_DIR:-$HOME/.local/bin}"
+repo="${AKAPIT_REPO:-peelar/akapit}"
+app_dir="${AKAPIT_APP_DIR:-$HOME/Applications}"
+bin_dir="${AKAPIT_BIN_DIR:-$HOME/.local/bin}"
+app="$app_dir/Akapit.app"
+command="$bin_dir/akapit"
+zip="akapit-macos-arm64.zip"
 
-rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$bin"
-cp "$binary" "$app/Contents/MacOS/akapit"
+fail() { echo "akapit: $*" >&2; exit 1; }
 
-# The icon, in the sizes macOS asks for.
-iconset="$(mktemp -d)/Akapit.iconset"
-mkdir "$iconset"
-for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" assets/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
-  sips -z "$((size * 2))" "$((size * 2))" assets/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$iconset" -o "$app/Contents/Resources/Akapit.icns"
+# The whole script is read before any of it runs, so a download cut short does nothing.
+main() {
+  [ "$(uname -s)" = Darwin ] || fail "this installer is for macOS."
 
-# AKAPIT_GUI makes the binary run the app instead of acting as the command line.
-cat > "$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>Akapit</string>
-  <key>CFBundleDisplayName</key><string>Akapit</string>
-  <key>CFBundleIdentifier</key><string>md.akapit.Akapit</string>
-  <key>CFBundleExecutable</key><string>akapit</string>
-  <key>CFBundleIconFile</key><string>Akapit</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>12.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>LSEnvironment</key>
-  <dict><key>AKAPIT_GUI</key><string>1</string></dict>
-  <key>CFBundleDocumentTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleTypeName</key><string>Markdown</string>
-      <key>CFBundleTypeRole</key><string>Editor</string>
-      <key>LSHandlerRank</key><string>Alternate</string>
-      <key>LSItemContentTypes</key>
-      <array><string>net.daringfireball.markdown</string><string>public.plain-text</string></array>
-    </dict>
-  </array>
-</dict>
-</plist>
-PLIST
+  # Only ever replace or remove a command this script made.
+  if [ -L "$command" ]; then
+    case "$(readlink "$command")" in
+      */Akapit.app/Contents/MacOS/akapit) ;;
+      *) fail "$command belongs to something else." ;;
+    esac
+  elif [ -e "$command" ]; then
+    fail "$command belongs to something else."
+  fi
 
-ln -sf "$app/Contents/MacOS/akapit" "$bin/akapit"
-echo "Installed $app"
-echo "Installed $bin/akapit"
-case ":$PATH:" in
-  *":$bin:"*) ;;
-  *) echo "Add $bin to your PATH to use the akapit command." ;;
-esac
+  # An open app is never quit from here.
+  if pgrep -f "$app/Contents/MacOS/akapit" >/dev/null; then
+    fail "Akapit is open. Quit it and run this again."
+  fi
+
+  local_app=""
+  case "${1:-}" in
+    "") ;;
+    --app) [ $# -eq 2 ] || fail "--app needs a path."; local_app="$2" ;;
+    --uninstall)
+      rm -rf "$app" "$command"
+      echo "Removed Akapit. Your settings are still in ~/.config/akapit."
+      return ;;
+    *) fail "unknown option: $1" ;;
+  esac
+
+  mkdir -p "$app_dir" "$bin_dir"
+  # Beside its destination, so the finished app moves into place in one step.
+  work="$(mktemp -d "$app_dir/.akapit-install.XXXXXX")"
+  trap 'rm -rf "$work"' EXIT
+
+  if [ -n "$local_app" ]; then
+    ditto "$local_app" "$work/Akapit.app"
+  else
+    # A shell running under Rosetta reports x86_64 on Apple silicon.
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] || fail "the download is for Apple silicon. On an Intel Mac, build from source: https://github.com/$repo#build-from-source"
+    base="${AKAPIT_DOWNLOAD_URL:-https://github.com/$repo/releases/latest/download}"
+    echo "Downloading Akapit…"
+    curl -fsSL -o "$work/$zip" "$base/$zip" || fail "could not download $base/$zip"
+    curl -fsSL -o "$work/$zip.sha256" "$base/$zip.sha256" || fail "could not download $base/$zip.sha256"
+    (cd "$work" && shasum -a 256 -c "$zip.sha256" >/dev/null) || fail "the download is damaged. Run this again."
+    ditto -x -k "$work/$zip" "$work"
+  fi
+  codesign --verify --deep --strict "$work/Akapit.app"
+
+  rm -rf "$app"
+  mv "$work/Akapit.app" "$app"
+  ln -sfn "$app/Contents/MacOS/akapit" "$command"
+
+  echo "Installed $("$command" --version) in $app"
+  case ":$PATH:" in
+    *":$bin_dir:"*) echo "Start writing: akapit post.md" ;;
+    *) echo "To use the akapit command, add this to your shell profile: export PATH=\"$bin_dir:\$PATH\"" ;;
+  esac
+}
+
+main "$@"
