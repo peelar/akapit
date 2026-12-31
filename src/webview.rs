@@ -68,10 +68,10 @@ impl WebPane {
                 }
                 self.view = mac::attach(&self.slot, self.on_press.take());
             }
-            if let Some(view) = &self.view {
-                if self.loaded.as_deref() != Some(url) {
-                    mac::load(view, url);
-                }
+            if let Some(view) = &self.view
+                && self.loaded.as_deref() != Some(url)
+            {
+                mac::load(view, url);
             }
         }
         self.loaded = Some(url.to_string());

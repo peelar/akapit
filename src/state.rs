@@ -228,10 +228,10 @@ impl State {
         };
         state.restyle();
 
-        if !launch.headless {
-            if let Some(handle) = state.handle.clone() {
-                state.disk = Some(Disk::start(move |event| handle.update(move |s: &mut State, tx| s.disk_event(event, tx))));
-            }
+        if !launch.headless
+            && let Some(handle) = state.handle.clone()
+        {
+            state.disk = Some(Disk::start(move |event| handle.update(move |s: &mut State, tx| s.disk_event(event, tx))));
         }
         let start = launch.open.clone().or_else(|| state.session.folder.clone()).or_else(|| state.session.file.clone());
         if let Some(path) = start {
@@ -245,10 +245,10 @@ impl State {
         if launch.headless {
             state.sections = disk::list_now(&state.roots());
         }
-        if let Some(theme) = &launch.theme {
-            if let Err(error) = state.set_theme(theme) {
-                state.toast = Some(error);
-            }
+        if let Some(theme) = &launch.theme
+            && let Err(error) = state.set_theme(theme)
+        {
+            state.toast = Some(error);
         }
         if launch.palette {
             state.open_palette(PaletteMode::Go);
@@ -1195,18 +1195,18 @@ impl State {
             self.doc.touched = None;
             changed = true;
         }
-        if self.view == ViewMode::Site && self.server_status == ServerStatus::Ready {
-            if let Some(url) = self.page_url() {
-                if self.web.show(&url) {
-                    tx.wake_after_key(WEB, Duration::from_millis(30));
-                } else if self.site_follow_due {
-                    // A page that is still loading has nothing to scroll to yet.
-                    if self.web.loading() {
-                        tx.wake_after_key(WEB, Duration::from_millis(100));
-                    } else {
-                        self.site_follow_due = false;
-                        self.web.scroll_to_heading(self.site_at.as_deref());
-                    }
+        if self.view == ViewMode::Site && self.server_status == ServerStatus::Ready
+            && let Some(url) = self.page_url()
+        {
+            if self.web.show(&url) {
+                tx.wake_after_key(WEB, Duration::from_millis(30));
+            } else if self.site_follow_due {
+                // A page that is still loading has nothing to scroll to yet.
+                if self.web.loading() {
+                    tx.wake_after_key(WEB, Duration::from_millis(100));
+                } else {
+                    self.site_follow_due = false;
+                    self.web.scroll_to_heading(self.site_at.as_deref());
                 }
             }
         }

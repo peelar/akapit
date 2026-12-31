@@ -19,7 +19,7 @@ impl Palette {
         } else {
             let mut scored: Vec<(i32, usize)> = self.items.iter().enumerate().filter_map(|(i, item)| score_combobox_match(&query, &item.label).map(|score| (score, i))).collect();
             // The sort is stable, so equal matches keep the order files, headings, commands.
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
             self.hits = scored.into_iter().map(|(_, i)| i).collect();
         }
         self.active = 0;

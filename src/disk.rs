@@ -209,10 +209,10 @@ pub fn is_markdown(path: &Path) -> bool {
 /// since the last listing.
 fn entry(path: PathBuf, heads: &mut HashMap<PathBuf, (Stamp, Entry)>) -> Option<Entry> {
     let now = stamp(&path)?;
-    if let Some((seen, entry)) = heads.get(&path) {
-        if *seen == now {
-            return Some(entry.clone());
-        }
+    if let Some((seen, entry)) = heads.get(&path)
+        && *seen == now
+    {
+        return Some(entry.clone());
     }
     let mut head = Vec::with_capacity(2048);
     std::fs::File::open(&path).ok()?.take(2048).read_to_end(&mut head).ok()?;
