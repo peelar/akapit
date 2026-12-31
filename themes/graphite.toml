@@ -1,0 +1,7 @@
+# Neutral dark with an amber accent.
+name = "Graphite"
+dark = true
+background = "#1b1b1d"
+text = "#dedee0"
+accent = "#f0a848"
+font = "Iowan Old Style, Charter, Georgia"

@@ -1,0 +1,10 @@
+# Paper's night side: pale ink on deep blue.
+name = "Ink"
+dark = true
+background = "#12142a"
+text = "#e6e3d8"
+accent = "#ff6ec0"
+muted = "#8d92b3"
+heading = "#a9bcff"
+link = "#8fa8ff"
+font = "Source Serif 4, Iowan Old Style, Charter, Georgia"

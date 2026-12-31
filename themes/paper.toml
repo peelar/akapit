@@ -1,0 +1,9 @@
+# Riso pink and blue on warm paper.
+name = "Paper"
+background = "#f6f3ea"
+text = "#1b1b2f"
+accent = "#ff48b0"
+muted = "#5b5f7a"
+heading = "#1a3791"
+link = "#2356c5"
+font = "Source Serif 4, Iowan Old Style, Charter, Georgia"

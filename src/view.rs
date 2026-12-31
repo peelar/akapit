@@ -1,0 +1,670 @@
+//! The window: a sidebar of files, the editor, and beside it the rendered Markdown or the
+//! site's page. Focus mode strips it down to the text.
+
+use rune::tok::motion;
+use rune::{Color, Cursor, Cx, El, LineFill, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, row, text, text_input};
+use rune_kit::{Checkbox, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, SegmentedControl};
+
+use crate::commands;
+use crate::disk::{Entry, Section};
+use crate::md::{LineKind, Style};
+use crate::props::{Kind, Row};
+use crate::state::{PaletteItem, PaletteMode, ServerStatus, State, ViewMode, reading_minutes};
+use crate::theme::{HEADING_SCALE, Theme, Typography};
+use crate::webview::WebPane;
+
+/// The height of the bar across the top, which is also the window's title bar.
+pub const TOP: f32 = 44.0;
+const STATUS: f32 = 28.0;
+const SIDEBAR: f32 = 252.0;
+/// Space between the text column and the edges of its pane.
+const GUTTER: f32 = 44.0;
+/// Rows of one sidebar section. The palette reaches the rest.
+const SECTION_ROWS: usize = 200;
+const PALETTE_ROWS: usize = 9;
+
+const TITLE: TextStyle = TextStyle::new(13.0, 600.0);
+const LABEL: TextStyle = TextStyle::new(12.5, 450.0);
+const SMALL: TextStyle = TextStyle::new(11.5, 500.0);
+const CAPS: TextStyle = TextStyle::new(10.5, 650.0).tracking(0.7);
+/// A property's value, and a row of the palette.
+const FIELD: TextStyle = TextStyle::new(13.5, 400.0).lh(20.0);
+/// The width of the column of property names.
+const PROPERTY_NAMES: f32 = 132.0;
+
+/// What every part of the window is drawn from.
+struct Ui<'a> {
+    s: &'a State,
+    t: &'a Theme,
+    k: &'a Kit,
+    md: &'a MarkdownStyle,
+    type_: Typography,
+    /// Room the window's own controls (the traffic lights) take at the top left.
+    lights: f32,
+    window_height: f32,
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let (theme, md) = s.theme(cx.system_dark());
+    let ui = Ui { s, t: theme, k: &theme.kit, md, type_: s.typography(), lights: cx.chrome_insets().leading, window_height: cx.window_size().1 };
+    let focus = s.focus_mode;
+
+    let sidebar_width = if s.session.sidebar && !focus { SIDEBAR } else { 0.0 };
+    let side = el().key("sidebar").h_full().animated_width(sidebar_width, motion::GLIDE).clip_x().fill(ui.k.c.bg_deep).child(sidebar(&ui));
+
+    let mut panes = row().grow(1.0).min_h(0.0).w_full().child(editor(&ui));
+    if !focus {
+        panes = match s.view {
+            ViewMode::Write => panes,
+            ViewMode::Preview => panes.child(rule_vertical(&ui)).child(preview(&ui)),
+            ViewMode::Site => panes.child(rule_vertical(&ui)).child(site(&ui)),
+        };
+    }
+
+    let mut main = col().grow(1.0).min_w(0.0).h_full().child(collapsing("top", TOP, focus, top_bar(&ui)));
+    if s.doc.conflict.is_some() && !focus {
+        main = main.child(conflict_banner(&ui));
+    }
+    main = main.child(panes).child(collapsing("status", STATUS, focus, status_bar(&ui)));
+
+    let mut layer = Vec::new();
+    if let Some(message) = &s.toast {
+        layer.push(toast(&ui, message));
+    }
+    palette(&ui, &mut layer);
+    rune_kit::root(row().w_full().h_full().fill(theme.bg).child(side).child(main), layer)
+}
+
+/// A bar that folds away in focus mode.
+fn collapsing(key: &'static str, height: f32, hidden: bool, bar: El) -> El {
+    el().key(key).w_full().animated_height(if hidden { 0.0 } else { height }, motion::GLIDE).clip_y().child(bar)
+}
+
+fn rule_vertical(ui: &Ui) -> El {
+    el().w(1.0).h_full().fill(ui.k.c.border_base)
+}
+
+fn rule_horizontal(ui: &Ui) -> El {
+    el().h(1.0).w_full().fill(ui.k.c.border_base)
+}
+
+// -------------------------------------------------------------------- bars
+
+fn top_bar(ui: &Ui) -> El {
+    let s = ui.s;
+    let toggle = IconButton::new(&rune_kit::shell::SIDEBAR)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Show or hide the sidebar")
+        .on_press(|s: &mut State| s.toggle_sidebar())
+        .build(ui.k)
+        .key("sidebar-toggle");
+    let mut title = row().gap(8.0).items_center().min_w(0.0).shrink().child(text(s.doc.title()).font(TITLE).color(ui.t.text).truncate());
+    if s.doc.front.draft {
+        title = title.child(tag(ui, "Draft"));
+    }
+    let selected = ViewMode::ALL.iter().position(|v| *v == s.view);
+    let views = SegmentedControl::new(&["Write", "Preview", "Site"], selected)
+        .on_pick(|s: &mut State, i: usize, tx: &mut Tx| s.set_view(ViewMode::ALL[i.min(2)], tx))
+        .fit()
+        .build(ui.k)
+        .key("view-switch");
+    // With the sidebar closed, the bar starts under the traffic lights and has to clear them.
+    let lead = if s.session.sidebar { 10.0 } else { ui.lights.max(10.0) };
+    col().w_full().h(TOP).child(
+        row().w_full().h(TOP - 1.0).items_center().gap(10.0).pl(lead).pr(12.0).window_drag().child(toggle).child(title).child(el().grow(1.0)).child(views),
+    ).child(rule_horizontal(ui))
+}
+
+fn tag(ui: &Ui, label: &str) -> El {
+    row().h(18.0).px(6.0).radius(4.0).items_center().fill(ui.t.accent.alpha(0.16)).child(text(label.to_uppercase()).font(CAPS).color(ui.t.text))
+}
+
+fn status_bar(ui: &Ui) -> El {
+    let s = ui.s;
+    let doc = &s.doc;
+    let (start, end) = doc.edit.range();
+    let mut crumbs: Vec<String> = Vec::new();
+    if let Some(path) = &doc.path {
+        let collection = s.site.as_ref().and_then(|site| site.collection_of(path)).map(|c| c.name.clone());
+        let folder = || path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        crumbs.extend(collection.or_else(folder));
+    }
+    crumbs.extend(doc.scan.heading_path(start).iter().map(|h| h.title.clone()));
+
+    let words = if start == end { format!("{} words", grouped(doc.scan.words)) } else { format!("{} of {} words", grouped(doc.edit.selected().split_whitespace().count()), grouped(doc.scan.words)) };
+    let (line, column) = doc.caret_position();
+    let saved = match (&doc.path, doc.dirty()) {
+        (None, _) => "Not in a file",
+        (Some(_), true) => "Edited",
+        (Some(_), false) => "Saved",
+    };
+    let facts = format!("{words}  ·  {} min  ·  {line}:{column}  ·  {saved}", reading_minutes(doc.scan.words));
+    col().w_full().h(STATUS).child(rule_horizontal(ui)).child(
+        row()
+            .w_full()
+            .h(STATUS - 1.0)
+            .items_center()
+            .gap(16.0)
+            .px(14.0)
+            .child(text(crumbs.join("  ›  ")).font(SMALL).color(ui.t.muted).truncate().grow(1.0))
+            .child(text(facts).key("status-facts").font(SMALL).color(ui.t.muted)),
+    )
+}
+
+/// 12345 as 12,345.
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn conflict_banner(ui: &Ui) -> El {
+    row()
+        .key("conflict")
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .px(14.0)
+        .py(8.0)
+        .fill(ui.t.accent.alpha(0.14))
+        .child(text("This file changed on disk while you had unsaved edits.").font(LABEL).color(ui.t.text).truncate().grow(1.0))
+        .child(button(ui, "Use the file's version").key("conflict-theirs").on_press(|s: &mut State, tx: &mut Tx| s.resolve_conflict(true, tx)))
+        .child(button(ui, "Keep mine").key("conflict-mine").on_press(|s: &mut State, tx: &mut Tx| s.resolve_conflict(false, tx)))
+}
+
+fn button(ui: &Ui, label: &str) -> El {
+    row()
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(26.0)
+        .px(10.0)
+        .radius(6.0)
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .fill(ui.t.text.alpha(0.08))
+        .hover_fill(ui.t.text.alpha(0.14))
+        .child(text(label).font(LABEL).color(ui.t.text))
+}
+
+fn toast(ui: &Ui, message: &str) -> El {
+    let pill = row()
+        .key("toast")
+        .role("status")
+        .max_w(560.0)
+        .px(14.0)
+        .py(9.0)
+        .radius(10.0)
+        .fill(ui.t.text)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut State| s.toast = None)
+        .child(text(message).font(LABEL).color(ui.t.bg).wrap());
+    row().pin(Some(0.0), None, Some(0.0), Some(STATUS + 18.0)).justify_center().child(pill)
+}
+
+// -------------------------------------------------------------------- sidebar
+
+fn sidebar(ui: &Ui) -> El {
+    let s = ui.s;
+    let mut list = col().w_full().px(8.0).pb(16.0);
+    for section in &s.sections {
+        list = list.child(section_header(ui, section));
+        for entry in section.entries.iter().take(SECTION_ROWS) {
+            list = list.child(file_row(ui, entry));
+        }
+        if section.entries.len() > SECTION_ROWS {
+            list = list.child(hint(ui, &format!("{} more. Find them with ⌘P.", section.entries.len() - SECTION_ROWS)));
+        }
+        if section.entries.is_empty() {
+            list = list.child(hint(ui, "No Markdown files here yet."));
+        }
+    }
+    if s.sections.is_empty() {
+        list = list.child(hint(ui, "Open a file or a folder to see its Markdown here: margin ~/notes"));
+    }
+    col()
+        .w(SIDEBAR)
+        .h_full()
+        .child(el().h(TOP).w_full().window_drag())
+        .child(col().key("sidebar-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar(ui.k))
+}
+
+fn section_header(ui: &Ui, section: &Section) -> El {
+    let name = section.title.clone();
+    let add = row()
+        .key(format!("new-in:{}", section.title))
+        .role("button")
+        .label(format!("New post in {}", section.title))
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .hover_fill(ui.t.text.alpha(0.1))
+        .on_press(move |s: &mut State| s.open_new_post(&name))
+        .child(text("+").font(TextStyle::new(15.0, 400.0)).color(ui.t.muted));
+    row().w_full().h(28.0).mt(6.0).items_center().pl(10.0).pr(4.0).child(text(section.title.to_uppercase()).font(CAPS).color(ui.t.faint).truncate().grow(1.0)).child(add)
+}
+
+fn file_row(ui: &Ui, entry: &Entry) -> El {
+    let selected = ui.s.doc.path.as_ref() == Some(&entry.path);
+    let path = entry.path.clone();
+    let mut line = row()
+        .key(format!("file:{}", entry.path.display()))
+        .role("button")
+        .label(entry.title.as_str())
+        .w_full()
+        .h(30.0)
+        .items_center()
+        .gap(8.0)
+        .px(10.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(if selected { ui.t.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .hover_fill(if selected { ui.t.accent.alpha(0.22) } else { ui.t.text.alpha(0.06) })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Err(error) = s.open(&path, tx) {
+                s.show_toast(error, tx);
+            }
+        })
+        .child(text(entry.title.as_str()).font(LABEL).color(if selected { ui.t.text } else { ui.t.muted }).truncate().grow(1.0));
+    if entry.draft {
+        line = line.child(el().size(6.0, 6.0).radius(3.0).fill(ui.t.accent).help("Draft"));
+    }
+    line
+}
+
+fn hint(ui: &Ui, message: &str) -> El {
+    el().w_full().px(10.0).py(6.0).child(text(message).font(SMALL).color(ui.t.faint).wrap())
+}
+
+// -------------------------------------------------------------------- editor
+
+fn editor(ui: &Ui) -> El {
+    let s = ui.s;
+    let typewriter = s.focus_mode && s.settings.typewriter;
+    // Typewriter mode keeps the caret's line in the middle, which the first and last lines can
+    // only reach with half a window of room above and below them.
+    let room = if typewriter { (ui.window_height * 0.45).round() } else { 56.0 };
+    // Room under the last line, so it can be scrolled up from the bottom edge.
+    let mut page = col().w_full().max_w(s.settings.width + 2.0 * GUTTER).px(GUTTER).pt(room).pb((ui.window_height * 0.45).round());
+    if !s.focus_mode && (s.doc.props.exists() || s.adding_property) {
+        page = page.child(properties(ui));
+    }
+    let styling = styling(ui);
+    let field = text_input(&s.doc.edit, ui.t.body(&ui.type_))
+        .key("editor")
+        .label("Text")
+        .w_full()
+        .color(ui.t.text)
+        .caret(ui.t.accent, ui.t.selection)
+        .placeholder("Start writing…", ui.t.faint)
+        .return_inserts_newline(true)
+        .wrap_anywhere()
+        .spellcheck(true)
+        .spellcheck_skip(styling.unspelled)
+        .spans(styling.spans)
+        .strikes(styling.strikes)
+        .line_fills(styling.fills)
+        .text_highlight(TextHighlight::caret(s.doc.edit.focus, Color::TRANSPARENT).key("caret-line"))
+        .on_edit(|s: &mut State| &mut s.doc.edit)
+        .on_input_change(|s: &mut State, tx: &mut Tx| s.text_changed(tx))
+        .on_input_selection(|s: &mut State, tx: &mut Tx| s.caret_moved(tx))
+        .on_input_key(commands::editor_key);
+    col()
+        .key("editor-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(page.child(field))
+        .scroll_bar(ui.k)
+}
+
+// -------------------------------------------------------------------- properties
+
+/// The front matter as rows of names and values above the text.
+fn properties(ui: &Ui) -> El {
+    let (s, t) = (ui.s, ui.t);
+    let mut rows = col().key("properties").w_full();
+    for (index, row) in s.doc.props.rows.iter().enumerate() {
+        rows = rows.child(property(ui, index, row));
+    }
+    let add = text_input(&s.doc.props.add, FIELD)
+        .key("prop-add")
+        .label("Add property")
+        .w_full()
+        .py(4.0)
+        .single_line()
+        .color(t.text)
+        .caret(t.accent, t.selection)
+        .placeholder("Add property", t.faint)
+        .on_edit(|s: &mut State| &mut s.doc.props.add)
+        .on_input_key(commands::add_property_key);
+    rows.child(add).child(el().h(1.0).w_full().mt(10.0).mb(30.0).fill(ui.k.c.border_base))
+}
+
+fn property(ui: &Ui, index: usize, prop: &Row) -> El {
+    let t = ui.t;
+    let field = |style: TextStyle, label: &str| {
+        text_input(&prop.edit, style)
+            .key(format!("prop:{index}"))
+            .label(label)
+            .grow(1.0)
+            .min_w(0.0)
+            .py(4.0)
+            .wrap_anywhere()
+            .color(t.text)
+            .caret(t.accent, t.selection)
+            .placeholder("Empty", t.faint)
+            .on_edit(move |s: &mut State| s.doc.props.field(index))
+            .on_input_change(|s: &mut State, tx: &mut Tx| s.props_changed(tx))
+            .on_input_key(commands::property_key)
+    };
+    let value = match prop.kind {
+        Kind::Raw => return row_of(ui, index, "this line", None, field(TextStyle::new(12.5, 400.0).mono().lh(20.0), "Front matter line")),
+        Kind::Group => el().grow(1.0),
+        Kind::Bool => row().grow(1.0).h(28.0).items_center().child(
+            Checkbox::new(prop.checked())
+                .label(prop.key.as_str())
+                .hide_label()
+                .on_toggle_tx(move |s: &mut State, tx: &mut Tx| s.toggle_property(index, tx))
+                .build(ui.k)
+                .key(format!("prop:{index}")),
+        ),
+        Kind::Text | Kind::List { .. } => field(FIELD, &prop.key),
+    };
+    // Two spaces of YAML indent step a nested name in by one notch.
+    let depth = prop.indent.chars().count() as f32 * 7.0;
+    let name = text(prop.key.as_str()).font(LABEL).color(t.muted).truncate().w((PROPERTY_NAMES - depth).max(40.0)).ml(depth).mt(5.5);
+    row_of(ui, index, &prop.key, Some(name), value)
+}
+
+/// One row: the name, the value, and a button that shows on hover and removes the row.
+fn row_of(ui: &Ui, index: usize, what: &str, name: Option<El>, value: El) -> El {
+    let remove = row()
+        .key(format!("prop-remove:{index}"))
+        .role("button")
+        .label(format!("Remove {what}"))
+        .size(20.0, 20.0)
+        .mt(4.0)
+        .radius(5.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .group_opacity(0.0, 1.0)
+        .hover_fill(ui.t.text.alpha(0.1))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.remove_property(index, tx))
+        .child(text("×").font(TextStyle::new(14.0, 400.0)).color(ui.t.muted));
+    let mut line = row().hover_group().w_full().min_h(28.0).items_start().gap(8.0);
+    if let Some(name) = name {
+        line = line.child(name);
+    }
+    line.child(value).child(remove)
+}
+
+struct Styling {
+    spans: Vec<Span>,
+    strikes: Vec<(usize, usize, Option<Color>)>,
+    fills: Vec<LineFill>,
+    /// Code, addresses and markup, which a spellchecker should leave alone.
+    unspelled: Vec<std::ops::Range<usize>>,
+}
+
+/// Turns what the scanner found into paint: sizes and weights for headings and emphasis, quiet
+/// colours for syntax, and backgrounds behind code.
+fn styling(ui: &Ui) -> Styling {
+    let (s, t) = (ui.s, ui.t);
+    let doc = &s.doc;
+    let size = ui.type_.size;
+    let mut out = Styling { spans: Vec::with_capacity(doc.scan.runs.len() + 2), strikes: Vec::new(), fills: Vec::new(), unspelled: Vec::new() };
+
+    for run in &doc.scan.runs {
+        let style = run.style;
+        let mut span = Span::new(run.range.start, run.range.end);
+        if run.level > 0 {
+            span = span.size((size * HEADING_SCALE[(run.level - 1) as usize]).round()).weight(700.0).color(t.heading);
+        }
+        if style.has(Style::STRONG) {
+            span = span.weight(700.0);
+        }
+        if style.has(Style::EMPH) {
+            span = span.italic();
+        }
+        if style.has(Style::QUOTE) {
+            span = span.color(t.muted);
+        }
+        if style.has(Style::LINK) {
+            span = span.color(t.link);
+        }
+        if style.has(Style::CODE) {
+            span = span.mono().size((size * 0.88).round());
+            if !style.has(Style::FENCED) {
+                span = span.bg(t.code_bg, 2.0);
+            }
+        }
+        if style.has(Style::META) {
+            span = span.mono().size((size * 0.88).round()).color(t.muted);
+        }
+        if style.has(Style::STRIKE) {
+            span = span.color(t.muted);
+            out.strikes.push((run.range.start, run.range.end, Some(t.muted)));
+        }
+        if style.has(Style::URL) || style.has(Style::MARKER) {
+            span = span.color(t.faint);
+        }
+        if style.has(Style::CODE) || style.has(Style::URL) || style.has(Style::META) {
+            out.unspelled.push(run.range.clone());
+        }
+        out.spans.push(span);
+    }
+
+    // Focus mode leaves only the paragraph being written at full strength. These come last so
+    // their colour wins over the syntax colours above.
+    if s.focus_mode {
+        let dim = t.text.mix(t.bg, 0.68);
+        let lit = doc.scan.block_at(doc.edit.focus).cloned().unwrap_or(doc.edit.focus..doc.edit.focus);
+        if lit.start > 0 {
+            out.spans.push(Span::new(0, lit.start).color(dim));
+        }
+        if lit.end < doc.body().len() {
+            out.spans.push(Span::new(lit.end, doc.body().len()).color(dim));
+        }
+    }
+
+    // One background per run of code lines, one bar per run of quote lines.
+    // In focus mode they fade with the text they sit behind.
+    let lit = if s.focus_mode { doc.scan.block_at(doc.edit.focus).cloned() } else { None };
+    let lines = &doc.scan.lines;
+    let mut i = 0;
+    while i < lines.len() {
+        let kind = lines[i].kind;
+        let mut last = i;
+        while last + 1 < lines.len() && lines[last + 1].kind == kind {
+            last += 1;
+        }
+        let (start, end) = (lines[i].range.start, lines[last].range.end);
+        let faded = s.focus_mode && !lit.as_ref().is_some_and(|lit| lit.start < end && start < lit.end);
+        let strength = if faded { 0.3 } else { 1.0 };
+        match kind {
+            LineKind::Code => out.fills.push(LineFill::new(start, end).bg(t.code_bg.alpha(t.code_bg.a * strength)).radius(6.0).outset(10.0, 3.0)),
+            LineKind::Quote => out.fills.push(LineFill::new(start, end).left_bar(3.0, t.accent.alpha(strength)).outset(14.0, 0.0)),
+            _ => {}
+        }
+        i = last + 1;
+    }
+    if let Some(touched) = &doc.touched {
+        out.fills.push(LineFill::new(touched.start, touched.end).bg(t.accent.alpha(0.16)).radius(6.0).outset(10.0, 2.0));
+    }
+    out
+}
+
+// -------------------------------------------------------------------- preview
+
+fn pane(key: &'static str) -> El {
+    col().key(key).grow(1.0).min_w(0.0).h_full()
+}
+
+fn preview(ui: &Ui) -> El {
+    let s = ui.s;
+    let doc = &s.doc;
+    let size = ui.type_.size;
+    let mut page = col().w_full().max_w(s.settings.width + 2.0 * GUTTER).px(GUTTER).py(56.0);
+    // Front matter is not prose, so the title it holds is set as the page's heading instead.
+    if let Some(title) = &doc.front.title {
+        let heading = TextStyle::new((size * 1.9).round(), 700.0).family(ui.t.body(&ui.type_).family).lh((size * 2.3).round());
+        let mut facts: Vec<String> = doc.front.date.iter().cloned().collect();
+        facts.push(format!("{} min read", reading_minutes(doc.scan.words)));
+        if doc.front.draft {
+            facts.push("Draft".into());
+        }
+        page = page.child(text(title.as_str()).font(heading).color(ui.t.heading).wrap()).child(text(facts.join("  ·  ")).font(SMALL).color(ui.t.muted).mt(8.0).mb(size * 1.6));
+    }
+    let rendered = Markdown::borrowed()
+        .key("preview")
+        .block_keys(doc.scan.blocks.iter().enumerate().map(|(index, block)| (block.start, State::preview_key(index))))
+        .windowed(true)
+        .selectable(true)
+        .on_link_tx(|s: &mut State, url: &str, tx: &mut Tx| s.follow_link(url, tx))
+        .render_str(ui.md, doc.body());
+    pane("preview-pane").child(col().key("preview-scroll").grow(1.0).min_h(0.0).w_full().items_center().scroll(ScrollSpec { stick_bottom: false }).child(page.child(rendered)).scroll_bar(ui.k))
+}
+
+// -------------------------------------------------------------------- site
+
+fn site(ui: &Ui) -> El {
+    let s = ui.s;
+    let Some(site) = &s.site else {
+        let why = s.site_error.clone().unwrap_or_else(|| "This file is not part of a site. A site is a folder with a margin.toml that says how to start its dev server and where each file's page lives.".into());
+        return pane("site-pane").child(message(ui, "No site here", &why, Some("Run `margin init` in the site's folder to create one."), None));
+    };
+    let url = s.page_url().unwrap_or_default();
+    let body = match &s.server_status {
+        ServerStatus::Ready if WebPane::EMBEDS => el().key("site-web").grow(1.0).min_h(0.0).w_full().fill(Color::WHITE).native_view(&s.web.slot),
+        ServerStatus::Ready => message(ui, "The page is ready", &url, Some("This build cannot embed a web view, so open the page in your browser. It reloads as you type."), Some(("Open in browser", "site.browser"))),
+        ServerStatus::Starting => message(ui, &format!("Starting {}", site.config.site.dev), &s.server_log(), None, None),
+        ServerStatus::Stopped => message(ui, "The dev server is stopped", &site.config.site.dev, None, Some(("Start it", "site.start"))),
+        ServerStatus::Failed(error) => message(ui, "The dev server did not start", error, None, Some(("Try again", "site.start"))),
+    };
+    let dot = match &s.server_status {
+        ServerStatus::Ready => ui.k.c.success.fg,
+        ServerStatus::Starting => ui.k.c.warning.fg,
+        ServerStatus::Stopped => ui.t.faint,
+        ServerStatus::Failed(_) => ui.k.c.danger.fg,
+    };
+    let address = row()
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .gap(8.0)
+        .px(12.0)
+        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+        .child(text(url).key("site-url").font(SMALL).color(ui.t.muted).truncate().grow(1.0))
+        .child(button(ui, "Reload").key("site-reload").on_press(|s: &mut State| s.web.reload()))
+        .child(button(ui, "Browser").key("site-browser").on_press(|s: &mut State, tx: &mut Tx| run_command(s, "site.browser", tx)));
+    pane("site-pane").child(address).child(rule_horizontal(ui)).child(body)
+}
+
+fn run_command(s: &mut State, id: &str, tx: &mut Tx) {
+    if let Err(error) = commands::run(s, id, tx) {
+        s.show_toast(error, tx);
+    }
+}
+
+/// A centred note for a pane that has nothing to show yet, with an optional button that runs a
+/// command.
+fn message(ui: &Ui, title: &str, detail: &str, hint: Option<&str>, action: Option<(&str, &'static str)>) -> El {
+    let mut note = col().max_w(460.0).gap(10.0).px(24.0).child(text(title).font(TextStyle::new(15.0, 600.0)).color(ui.t.text).wrap());
+    if !detail.is_empty() {
+        note = note.child(text(detail).font(TextStyle::new(12.0, 400.0).mono().lh(18.0)).color(ui.t.muted).wrap());
+    }
+    if let Some(hint) = hint {
+        note = note.child(text(hint).font(LABEL).color(ui.t.muted).wrap());
+    }
+    if let Some((label, command)) = action {
+        note = note.child(row().mt(4.0).child(button(ui, label).key(format!("run:{command}")).on_press(move |s: &mut State, tx: &mut Tx| run_command(s, command, tx))));
+    }
+    col().grow(1.0).min_h(0.0).w_full().center().child(note)
+}
+
+// -------------------------------------------------------------------- palette
+
+fn palette(ui: &Ui, layer: &mut Vec<El>) {
+    let (s, t) = (ui.s, ui.t);
+    let Some(palette) = &s.palette else { return };
+    let (title, placeholder) = match palette.mode {
+        PaletteMode::Go => ("Go to", "Go to a file, heading or command"),
+        PaletteMode::Commands => ("Commands", "Run a command"),
+        PaletteMode::NewPost => ("New post", "Title of the new post"),
+    };
+    let field = text_input(&s.palette_query, TextStyle::new(15.0, 400.0).lh(22.0))
+        .key("palette-field")
+        .label(title)
+        .autofocus()
+        .w_full()
+        .px(16.0)
+        .py(13.0)
+        .single_line()
+        .color(t.text)
+        .caret(t.accent, t.selection)
+        .placeholder(placeholder, t.faint)
+        .on_edit(|s: &mut State| &mut s.palette_query)
+        .on_input_change(|s: &mut State, _: &mut Tx| s.refilter_palette());
+
+    let first = (palette.active + 1).saturating_sub(PALETTE_ROWS);
+    let mut list = col().w_full().padding(6.0);
+    for (i, &hit) in palette.hits.iter().enumerate().skip(first).take(PALETTE_ROWS) {
+        list = list.child(palette_row(ui, i, &palette.items[hit], i == palette.active));
+    }
+    if palette.hits.is_empty() {
+        list = list.child(hint(ui, "Nothing matches."));
+    }
+    // A sheet of the page's own colour, lifted a little, with a hairline under the field.
+    let surface = if t.dark { t.bg.mix(t.text, 0.07) } else { t.bg.mix(Color::WHITE, 0.6) };
+    let panel = col()
+        .w(540.0)
+        .radius(12.0)
+        .fill(surface)
+        .border(1.0, t.text.alpha(0.12))
+        .shadow(18.0, 50.0, Color::BLACK.alpha(if t.dark { 0.5 } else { 0.16 }))
+        .child(field)
+        .child(el().h(1.0).w_full().fill(t.text.alpha(0.08)))
+        .child(list);
+    rune_kit::headless::Dialog::new("palette")
+        .open(true)
+        .label(title)
+        .scrim(el())
+        .layer_box(col().items_center().pt((ui.window_height * 0.16).round()))
+        .content(panel)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_palette(tx))
+        .build(layer);
+}
+
+fn palette_row(ui: &Ui, index: usize, item: &PaletteItem, active: bool) -> El {
+    row()
+        .key(format!("palette:{}", item.id))
+        .role("option")
+        .label(item.label.as_str())
+        .w_full()
+        .h(30.0)
+        .items_center()
+        .gap(12.0)
+        .px(10.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(if active { ui.t.text.alpha(0.07) } else { Color::TRANSPARENT })
+        .hover_fill(ui.t.text.alpha(0.05))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(palette) = &mut s.palette {
+                palette.active = index;
+            }
+            s.palette_choose(tx);
+        })
+        .child(text(item.label.as_str()).font(FIELD).color(ui.t.text).truncate().grow(1.0))
+        .child(text(item.detail.as_str()).font(SMALL).color(ui.t.faint))
+}

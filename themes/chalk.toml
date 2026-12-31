@@ -1,0 +1,6 @@
+# Plain black on white.
+name = "Chalk"
+background = "#ffffff"
+text = "#1f2328"
+accent = "#0969da"
+font = "Iowan Old Style, Charter, Georgia"
