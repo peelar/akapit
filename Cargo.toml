@@ -1,0 +1,23 @@
+[package]
+name = "margin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A fast, focused Markdown editor for writing blog posts, built on Rune and controllable from the command line."
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "c273722088c16852889a8c9355e4f05594d1220f" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c273722088c16852889a8c9355e4f05594d1220f", features = ["markdown"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
