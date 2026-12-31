@@ -452,8 +452,10 @@ mod tests {
         let port = free_port();
         let url = format!("http://127.0.0.1:{port}");
         let (tx, rx) = mpsc::channel();
-        // As a package manager does, the server runs in a process group of its own.
-        let command = format!("echo starting; python3 -c 'import os; os.setpgrp(); os.execvp(\"python3\", [\"python3\", \"-m\", \"http.server\", \"{port}\", \"--bind\", \"127.0.0.1\"])' & wait");
+        // As a package manager does, the server runs in a process group of its own. Not Python's
+        // `http.server`: it looks up its host's name first, which takes half a minute on some machines.
+        let serve = format!("import os, socketserver as s; os.setpgrp(); s.TCPServer.allow_reuse_address = True; s.TCPServer((\"127.0.0.1\", {port}), s.BaseRequestHandler).serve_forever()");
+        let command = format!("echo starting; python3 -c '{serve}' & wait");
         let server = DevServer::start(Path::new("/tmp"), &command, &url, move |e| tx.send(e).unwrap());
         assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(ServerEvent::Ready { reused: false }));
         assert!(server.log_tail(5).contains("starting"));
