@@ -813,7 +813,8 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(post.review.items.iter().map(|i| (&post.body()[i.range()], i.suggestion().unwrap(), post.line_of(i.start))).collect::<Vec<_>>(), [("brown", "red", 5), ("jumps", "leaps", 7)]);
         assert!(!post.dirty(), "a suggestion does not change the text");
-        assert!(post.suggest(0..post.body().len(), &post.body().to_string(), "agent", "").is_empty());
+        let body = post.body().to_string();
+        assert!(post.suggest(0..body.len(), &body, "agent", "").is_empty());
 
         // Typing above the passages leaves the suggestions on their words.
         post.edit.set_caret(0);
