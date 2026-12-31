@@ -1,0 +1,69 @@
+# Every push to main that passes the checks becomes a GitHub release, which the install command in
+# the README downloads. Pull requests run the same checks and release nothing.
+#
+# The version is Cargo.toml's while it has no release, else the next patch after the newest one:
+# raise it there for a minor or major release. A push that changes only docs releases nothing.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml names the version and components.
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  release:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # One release at a time, so two pushes never take the same version.
+    concurrency:
+      group: release
+    permissions:
+      contents: write
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pick the version
+        run: |
+          base=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          newest=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+          top=$(printf '%s\n%s\n' "$base" "${newest:-0.0.0}" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+          if git rev-parse -q --verify "refs/tags/v$top" >/dev/null; then
+            top=$(echo "$top" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }')
+          fi
+          echo "TAG=v$top" >> "$GITHUB_ENV"
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: ./package.sh --zip "$TAG" out
+      # The tag is created at the commit that was built.
+      - run: gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
