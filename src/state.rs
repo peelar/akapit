@@ -462,11 +462,10 @@ impl State {
     }
 
     fn persist(&self) {
-        if self.disk.is_none() {
-            return;
+        if let Some(disk) = &self.disk {
+            let session = Session { view: self.view.id().into(), ..self.session.clone() };
+            disk.send(disk::Request::Persist { dir: self.config_dir.clone(), session });
         }
-        let (session, dir) = (Session { view: self.view.id().into(), ..self.session.clone() }, self.config_dir.clone());
-        rune::task::spawn("akapit-session", move || session.save(&dir)).ok();
     }
 
     // ---------------------------------------------------------------- editing

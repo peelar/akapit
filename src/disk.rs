@@ -5,7 +5,7 @@
 //! wrote, so it can tell an outside edit (an agent, another editor, `git checkout`) from the
 //! app's own save without racing it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::front;
+use crate::settings::Session;
 
 /// How often the open file is checked for outside changes.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
@@ -30,6 +31,8 @@ pub enum Request {
     Save { path: PathBuf, text: String, revision: u64 },
     /// Write a small file of the app's own, or remove it when there is nothing to keep.
     Keep { path: PathBuf, text: Option<String> },
+    Persist { dir: PathBuf, session: Session },
+    Flush(Sender<bool>),
     /// The folders to list in the sidebar.
     List(Vec<Root>),
 }
@@ -80,6 +83,8 @@ impl Disk {
     pub fn start(on_event: impl Fn(Event) + Send + 'static) -> Disk {
         let (requests, inbox) = mpsc::channel::<Request>();
         std::thread::spawn(move || {
+            // A failed write blocks an update until the same file has been saved successfully.
+            let mut failed = HashSet::new();
             let mut watched: Option<Watched> = None;
             let mut roots: Vec<Root> = Vec::new();
             // Nothing to list yet is not news; a new set of folders always is.
@@ -97,15 +102,24 @@ impl Disk {
                             w.stamp = stamp(&path);
                         }
                         list_due = Instant::now();
+                        record_write(&mut failed, &path, error.is_none());
                         on_event(Event::Saved { path, revision, error });
                     }
                     Ok(Request::Keep { path, text }) => {
-                        // Losing this file loses pending notes, not the writer's text, so a
-                        // failure is not worth interrupting them for.
-                        match text {
-                            Some(text) => drop(write(&path, &text)),
-                            None => drop(std::fs::remove_file(&path)),
-                        }
+                        let saved = match text {
+                            Some(text) => write(&path, &text).is_ok(),
+                            None => match std::fs::remove_file(&path) {
+                                Ok(()) => true,
+                                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                            },
+                        };
+                        record_write(&mut failed, &path, saved);
+                    }
+                    Ok(Request::Persist { dir, session }) => {
+                        record_write(&mut failed, &dir, session.save(&dir).is_ok());
+                    }
+                    Ok(Request::Flush(reply)) => {
+                        let _ = reply.send(failed.is_empty());
                     }
                     Ok(Request::List(new_roots)) => {
                         roots = new_roots;
@@ -142,8 +156,27 @@ impl Disk {
         Disk { requests }
     }
 
+    /// Only used at restart. The worker answers after all previously queued writes.
+    pub fn flush(&self) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        self.send(Request::Flush(reply));
+        match result.recv_timeout(Duration::from_millis(500)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Akapit could not save all changes. Check file permissions before updating.".into()),
+            Err(_) => Err("Akapit is still saving. Try again in a moment.".into()),
+        }
+    }
+
     pub fn send(&self, request: Request) {
         self.requests.send(request).ok();
+    }
+}
+
+fn record_write(failed: &mut HashSet<PathBuf>, path: &Path, saved: bool) {
+    if saved {
+        failed.remove(path);
+    } else {
+        failed.insert(path.to_owned());
     }
 }
 
@@ -250,6 +283,27 @@ mod tests {
 
     fn next(inbox: &Receiver<Event>) -> Event {
         inbox.recv_timeout(Duration::from_secs(5)).expect("an event within five seconds")
+    }
+
+    #[test]
+    fn restart_waits_for_drafts_reviews_and_the_last_session() {
+        let dir = temp_dir("restart");
+        let (disk, _inbox) = start();
+        let file = dir.join("post.md");
+        let review = dir.join("review.json");
+        let session = Session { file: Some(file.clone()), ..Default::default() };
+        disk.send(Request::Save { path: file.clone(), text: "saved".into(), revision: 1 });
+        disk.send(Request::Keep { path: review.clone(), text: Some("[]".into()) });
+        disk.send(Request::Persist { dir: dir.clone(), session: Session::default() });
+        disk.send(Request::Persist { dir: dir.clone(), session: session.clone() });
+        disk.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved");
+        assert_eq!(std::fs::read_to_string(&review).unwrap(), "[]");
+        assert_eq!(Session::load(&dir), session);
+
+        disk.send(Request::Keep { path: file.join("unwritable"), text: Some("[]".into()) });
+        assert!(disk.flush().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

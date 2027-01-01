@@ -112,11 +112,10 @@ impl Session {
         std::fs::read_to_string(dir.join("state.toml")).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
     }
 
-    pub fn save(&self, dir: &Path) {
-        let Ok(text) = toml::to_string(self) else { return };
-        if std::fs::create_dir_all(dir).is_ok() {
-            std::fs::write(dir.join("state.toml"), text).ok();
-        }
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let text = toml::to_string(self).map_err(std::io::Error::other)?;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("state.toml"), text)
     }
 }
 
@@ -162,7 +161,7 @@ mod tests {
     fn a_session_survives_a_round_trip() {
         let dir = temp_dir("session");
         let session = Session { theme: "ink".into(), file: Some("/a/b.md".into()), view: "site".into(), sidebar: false, zoom: 2.0, hide_marks: false, spell_languages: vec!["pl".into(), "en-US".into()], ..Session::default() };
-        session.save(&dir);
+        session.save(&dir).unwrap();
         assert_eq!(Session::load(&dir), session);
         assert_eq!(Session::load(&dir.join("missing")), Session::default());
         std::fs::remove_dir_all(dir).unwrap();
