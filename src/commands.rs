@@ -23,6 +23,7 @@ const fn command(id: &'static str, title: &'static str, keys: &'static str, menu
 pub const OPEN_FILE: Command = command("file.open", "Open File…", "mod+o", "File");
 pub const OPEN_FOLDER: Command = command("file.open-folder", "Open Folder…", "mod+shift+o", "File");
 pub const NEW_POST: Command = command("file.new", "New Post…", "mod+n", "File");
+pub const ADD_NOTE: Command = command("note.add", "Add Note", "mod+shift+m", "Review");
 
 pub const COMMANDS: &[Command] = &[
     OPEN_FILE,
@@ -64,7 +65,7 @@ pub const COMMANDS: &[Command] = &[
     command("review.reject", "Reject Suggestion", "mod+shift+backspace", "Review"),
     command("review.accept-all", "Accept All Suggestions", "", "Review"),
     command("review.reject-all", "Reject All Suggestions", "", "Review"),
-    command("note.add", "Add Note", "mod+shift+m", "Review"),
+    ADD_NOTE,
     command("site.reload", "Reload Page", "mod+r", "Site"),
     command("site.browser", "Open Page in Browser", "mod+shift+b", "Site"),
     command("site.start", "Start Dev Server", "", "Site"),

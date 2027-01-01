@@ -140,6 +140,9 @@ pub struct State {
     pub note_text: TextEdit,
     /// `akapit review --wait` callers, answered when the writer adds or settles something.
     review_waiters: Vec<Reply>,
+    /// Whether the writer added or settled something no agent has read yet. The next
+    /// `akapit review --wait` is answered at once then.
+    review_unread: bool,
     /// Whether a review of the open document is on disk, to remove once nothing is pending.
     review_stored: bool,
     /// The find bar, when it is open, and what is typed in its two fields.
@@ -216,6 +219,7 @@ impl State {
             note_draft: None,
             note_text: TextEdit::new(""),
             review_waiters: Vec::new(),
+            review_unread: false,
             review_stored: false,
             find: None,
             find_query: TextEdit::new(""),
@@ -355,6 +359,7 @@ impl State {
                     self.close_doc();
                     self.doc = Doc::scratch();
                     self.review_stored = false;
+                    self.review_unread = false;
                     self.adding_property = false;
                     self.find = None;
                     self.focus_mode = false;
@@ -386,6 +391,7 @@ impl State {
         self.doc = Doc::from_text(Some(path.clone()), text);
         let review = Review::load(&self.config_dir, &path, self.doc.body());
         self.review_stored = !review.items.is_empty();
+        self.review_unread = review.items.iter().any(review::Item::by_writer);
         self.doc.set_review(review);
         self.refind();
         self.sync_site(&path);
@@ -615,11 +621,14 @@ impl State {
     /// for an agent that waits for them.
     fn review_changed(&mut self, by_writer: bool) {
         self.store_review();
-        if by_writer && !self.review_waiters.is_empty() {
+        if by_writer {
             let review = self.review_json();
+            let mut read = false;
             for reply in std::mem::take(&mut self.review_waiters) {
-                reply(ipc::ok(review.clone()));
+                // A caller that gave up waiting has not read anything.
+                read |= reply(ipc::ok(review.clone()));
             }
+            self.review_unread = !read;
         }
     }
 
@@ -695,8 +704,15 @@ impl State {
         if keep && !text.is_empty() && range.end <= len && self.doc.body().is_char_boundary(range.start) && self.doc.body().is_char_boundary(range.end) {
             self.doc.note(range, review::WRITER, &text);
             self.review_changed(true);
+            self.show_toast(if self.review_unread { "Kept for the agent's next review" } else { "Sent to the agent" }, tx);
         }
         tx.focus("editor", false);
+    }
+
+    /// The review as an answer to an agent, which has then read all there is.
+    fn read_review(&mut self) -> Value {
+        self.review_unread = false;
+        self.review_json()
     }
 
     /// The pending suggestions and notes and what became of the last ones, for `akapit review`.
@@ -751,7 +767,7 @@ impl State {
             return Err("The text already reads that way, so there is nothing to suggest.".into());
         }
         self.review_changed(false);
-        let mut answer = self.review_json();
+        let mut answer = self.read_review();
         answer["added"] = json!(added);
         Ok(answer)
     }
@@ -770,7 +786,7 @@ impl State {
         };
         let id = self.doc.note(range, &from, text);
         self.review_changed(false);
-        let mut answer = self.review_json();
+        let mut answer = self.read_review();
         answer["added"] = json!([id]);
         Ok(answer)
     }
@@ -1129,11 +1145,11 @@ impl State {
             }
             Request::Suggest { text, find, all, why, from } => self.suggest(text, find, all, why, from),
             Request::Note { text, find, line, from } => self.note(text, find, line, from),
-            Request::Review { wait: true } => {
+            Request::Review { wait: true } if !self.review_unread => {
                 self.review_waiters.push(reply);
                 return;
             }
-            Request::Review { wait: false } => Ok(self.review_json()),
+            Request::Review { .. } => Ok(self.read_review()),
             Request::Settle { ids, all, accept } => {
                 let unknown: Vec<String> = ids.iter().filter(|id| self.doc.review.get(**id).is_none()).map(u32::to_string).collect();
                 if !unknown.is_empty() {
@@ -1148,7 +1164,7 @@ impl State {
                     for id in ids {
                         self.settle(id, accept, false, tx).ok();
                     }
-                    Ok(self.review_json())
+                    Ok(self.read_review())
                 }
             }
             Request::Run { id } => commands::run(self, &id, tx).map(|()| self.status()),
@@ -1345,7 +1361,7 @@ mod tests {
         s.picking_file = true;
         assert!(s.restart_blocker().is_some());
         s.picking_file = false;
-        s.review_waiters.push(Box::new(|_| {}));
+        s.review_waiters.push(Box::new(|_| true));
         assert!(s.restart_blocker().is_some());
         s.review_waiters.clear();
         assert!(s.restart_blocker().is_none());

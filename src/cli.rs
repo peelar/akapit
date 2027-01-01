@@ -51,7 +51,8 @@ Review: changes the writer accepts or rejects, and notes on a passage
                                      the selection or the caret's paragraph
   review [--wait]                    Pending suggestions and notes with their ids, and what became
                                      of the last ones. --wait returns once the writer adds a note
-                                     or accepts, rejects or resolves something
+                                     or accepts, rejects or resolves something, and at once when
+                                     they did since an agent last read the review
   accept ID... | all                 Accept suggestions
   reject ID... | all                 Reject suggestions
   resolve ID...                      Resolve notes

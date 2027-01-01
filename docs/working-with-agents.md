@@ -22,8 +22,10 @@ the new words, who suggests them and why. Accept or Reject on the card, or from 
 ⌘Z after accepting brings the suggestion back. Review > Accept All and Reject All settle
 everything at once.
 
-A note is a comment on a passage. Yours are requests to the agent: it reads them with
-`akapit review`, answers with a suggestion or a note, and resolves yours. Suggestions and notes
+A note is a comment on a passage. Select the passage, right-click it and choose Add Note, or
+press ⇧⌘M. Yours are requests to the agent: one that waits with `akapit review --wait` gets the
+note as you press Return, and any other finds it the next time it runs `akapit review`. It answers
+with a suggestion or a note, and resolves yours. Suggestions and notes
 are kept in `~/.config/akapit/review/`, never in the Markdown file, so the site only ever shows
 text you accepted. They follow their passages as you edit around them.
 

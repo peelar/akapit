@@ -136,8 +136,9 @@ pub fn request(socket: &Path, request: &Request) -> io::Result<Value> {
     serde_json::from_str(&answer).map_err(io::Error::other)
 }
 
-/// Sends the answer to one request. It may be called long after the request arrived.
-pub type Reply = Box<dyn FnOnce(Value) + Send>;
+/// Sends the answer to one request, and says whether the client was still there to take it. It
+/// may be called long after the request arrived.
+pub type Reply = Box<dyn FnOnce(Value) -> bool + Send>;
 
 /// Listens on `socket` and hands each request to `handler` on a background thread. Fails with
 /// `AddrInUse` when another instance already answers there.
@@ -168,12 +169,13 @@ fn answer(stream: UnixStream, handler: &dyn Fn(Request, Reply)) {
         return;
     }
     let reply: Reply = Box::new(move |value: Value| {
-        // A client that gave up waiting is not an error worth reporting.
-        writeln!(writer, "{value}").ok();
+        writeln!(writer, "{value}").is_ok()
     });
     match serde_json::from_str::<Request>(&line) {
         Ok(request) => handler(request, reply),
-        Err(e) => reply(error(format!("Could not read the request: {e}"))),
+        Err(e) => {
+            reply(error(format!("Could not read the request: {e}")));
+        }
     }
 }
 
@@ -199,16 +201,18 @@ mod tests {
     #[test]
     fn a_request_reaches_the_handler_and_its_answer_comes_back() {
         let socket = temp_socket("roundtrip");
-        serve(&socket, |request, reply| match request {
-            Request::Run { id } => reply(ok(json!({ "ran": id }))),
-            _ => reply(error("unexpected")),
+        serve(&socket, |request, reply| {
+            reply(match request {
+                Request::Run { id } => ok(json!({ "ran": id })),
+                _ => error("unexpected"),
+            });
         })
         .unwrap();
         let answer = request(&socket, &Request::Run { id: "focus.on".into() }).unwrap();
         assert_eq!(answer, json!({"ok": true, "ran": "focus.on"}));
 
         // A second instance must not take over a socket that is being served.
-        let second = serve(&socket, |_, reply| reply(ok(json!({}))));
+        let second = serve(&socket, |_, reply| _ = reply(ok(json!({}))));
         assert_eq!(second.unwrap_err().kind(), io::ErrorKind::AddrInUse);
         std::fs::remove_file(&socket).ok();
     }
@@ -243,7 +247,7 @@ mod tests {
         // A stale socket file from a dead instance is replaced.
         let stale = temp_socket("stale");
         drop(UnixListener::bind(&stale).unwrap());
-        assert!(serve(&stale, |_, reply| reply(ok(json!({})))).is_ok());
+        assert!(serve(&stale, |_, reply| _ = reply(ok(json!({})))).is_ok());
         std::fs::remove_file(&socket).ok();
         std::fs::remove_file(&stale).ok();
     }

@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use rune::tok::motion;
-use rune::{Color, Cursor, Cx, El, LineFill, LineWidgetHeight, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{Color, Cursor, Cx, El, LineFill, LineWidgetHeight, PopupItem, PopupMenu, ScrollSpec, Shortcut, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text, text_input};
 use rune_kit::{Checkbox, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, SegmentedControl, glyphs};
 
 use crate::commands;
@@ -439,7 +439,8 @@ fn editor(ui: &Ui) -> El {
         .on_edit(|s: &mut State| &mut s.doc.edit)
         .on_input_change(|s: &mut State, tx: &mut Tx| s.text_changed(tx))
         .on_input_selection(|s: &mut State, tx: &mut Tx| s.caret_moved(tx))
-        .on_input_key(commands::editor_key);
+        .on_input_key(commands::editor_key)
+        .field_menu(|_: &mut State, _, menu| with_note_item(menu), |s: &mut State, id, _, tx| run_command(s, id, tx));
     let scroll = col()
         .key("editor-scroll")
         .grow(1.0)
@@ -454,6 +455,15 @@ fn editor(ui: &Ui) -> El {
         pane = pane.child(find_bar(ui, find));
     }
     pane.child(scroll)
+}
+
+/// The text's own context menu, with the command that leaves a note on what is selected.
+fn with_note_item(menu: PopupMenu) -> PopupMenu {
+    let item = PopupItem::new(commands::ADD_NOTE.id, commands::ADD_NOTE.title);
+    menu.separator().item(match commands::ADD_NOTE.keys.parse::<Shortcut>() {
+        Ok(shortcut) => item.key_equivalent(shortcut),
+        Err(_) => item,
+    })
 }
 
 // -------------------------------------------------------------------- find
@@ -601,7 +611,7 @@ fn note_field(ui: &Ui) -> El {
         .wrap_anywhere()
         .color(t.text)
         .caret(t.accent, t.selection)
-        .placeholder("A note on this passage. Return keeps it, Escape drops it.", t.faint)
+        .placeholder("A note to the agent about this passage. Return sends it, Escape drops it.", t.faint)
         .on_edit(|s: &mut State| &mut s.note_text)
         .on_input_key(commands::note_key);
     card(ui, "note-draft".to_string(), t.accent, col().grow(1.0).min_w(0.0).child(field))
@@ -1013,6 +1023,68 @@ mod tests {
         assert!(rt.find("welcome").is_some());
         assert!(rt.find("editor").is_none());
         rt
+    }
+
+    /// Right-clicks the text `x`, `y` points into the editor and picks Add Note.
+    fn add_note_from_menu(rt: &mut Runtime<State>, x: f32, y: f32) {
+        let [left, top, ..] = rt.elements().into_iter().find(|e| e.path.ends_with("/editor")).unwrap().rect;
+        rt.pointer_move(left + x, top + y);
+        rt.secondary_down(left + x, top + y);
+        rt.secondary_up(left + x, top + y);
+        rt.frame(0.0);
+        assert!(rt.popup_menu().and_then(|menu| menu.find("note.add")).is_some());
+        rt.resolve_popup(Some("note.add")).unwrap();
+        rt.frame(0.0);
+    }
+
+    fn type_note(rt: &mut Runtime<State>, note: &str) {
+        rt.key(KeyEvent { key: Key::Text(note.into()), mods: Default::default() });
+        rt.key(KeyEvent { key: Key::Enter, mods: Default::default() });
+        rt.frame(0.0);
+    }
+
+    /// Asks for the review as `akapit review --wait` does. `listening` is whether the caller is
+    /// still there when the answer comes.
+    fn wait_for_review(rt: &mut Runtime<State>, listening: bool) -> std::sync::mpsc::Receiver<serde_json::Value> {
+        let (send, answers) = std::sync::mpsc::channel();
+        let reply: crate::ipc::Reply = Box::new(move |value| listening && send.send(value).is_ok());
+        rt.update(|s, tx| s.request(crate::ipc::Request::Review { wait: true }, reply, tx));
+        answers
+    }
+
+    #[test]
+    fn a_note_from_the_context_menu_reaches_the_agent() {
+        let mut rt = start();
+        let path = std::env::temp_dir().join(format!("akapit-note-menu-{}.md", std::process::id()));
+        std::fs::write(&path, "First paragraph of the post.\n\nSecond paragraph.\n").unwrap();
+        rt.update(|s, tx| s.open(&path, tx).unwrap());
+        rt.frame(0.1);
+
+        // An agent that waits gets the note at once, about the selection that was clicked.
+        let answers = wait_for_review(&mut rt, true);
+        rt.update(|s, _| (s.doc.edit.anchor, s.doc.edit.focus) = (0, 15));
+        rt.frame(0.2);
+        add_note_from_menu(&mut rt, 20.0, 10.0);
+        assert_eq!(rt.state.note_draft, Some(0..15));
+        type_note(&mut rt, "Shorter");
+        let review = answers.try_recv().unwrap();
+        assert_eq!(review["pending"][0]["passage"], "First paragraph");
+        assert_eq!((&review["pending"][0]["from"], &review["pending"][0]["text"]), (&"writer".into(), &"Shorter".into()));
+        assert_eq!(rt.state.toast.as_deref(), Some("Sent to the agent"));
+
+        // It has read everything, so it waits again. When it gives up before the next note, that
+        // note is there for the wait after.
+        assert!(wait_for_review(&mut rt, false).try_recv().is_err());
+        rt.update(|s, _| (s.doc.edit.anchor, s.doc.edit.focus) = (6, 15));
+        rt.frame(0.3);
+        rt.update(|s, tx| s.start_note(tx));
+        rt.frame(0.4);
+        type_note(&mut rt, "Another word");
+        assert_eq!(rt.state.toast.as_deref(), Some("Kept for the agent's next review"));
+        let review = wait_for_review(&mut rt, true).try_recv().unwrap();
+        assert_eq!(review["pending"].as_array().unwrap().len(), 2);
+        assert!(wait_for_review(&mut rt, true).try_recv().is_err(), "nothing is new after that");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

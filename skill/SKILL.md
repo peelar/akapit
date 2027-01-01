@@ -52,7 +52,7 @@ A note is a comment on a passage. Notes from the writer are requests to you.
 - Answer a writer's note with a suggestion for its passage or a note of your own, then run `akapit resolve ID` for the writer's note.
 - `akapit note --as NAME --find "passage" "the note"` leaves a note. Use one for a question or an observation that is not a change to the text, such as a claim that needs a source. `--line N` attaches it to the paragraph at that line instead.
 - `closed` in the review lists what became of earlier items: `accepted`, `rejected`, `resolved`, `replaced`, or `outdated` (the writer deleted the passage). Do not suggest a rejected change again unless the writer asks.
-- `akapit review --wait --json` returns when the writer adds a note or settles a suggestion. Use it to wait for their answer instead of asking them to tell you.
+- `akapit review --wait --json` returns when the writer adds a note or settles a suggestion, and at once when they did since an agent last read the review. Use it to wait for their answer instead of asking them to tell you. Once you have answered what it returned, run it again, until the writer says they are done. If the command times out, run it again; nothing is lost in between.
 
 ## Other commands
 
