@@ -203,6 +203,13 @@ fn top_bar(ui: &Ui) -> El {
         .build(ui.k)
         .key("sidebar-toggle");
     let mut title = row().gap(8.0).items_center().min_w(0.0).shrink().child(text(s.doc.title()).font(TITLE).color(ui.t.text).truncate());
+    // Reserve the space so autosave doesn't move the Draft badge or change title truncation.
+    let dot = el().size(8.0, 8.0);
+    title = title.child(if s.doc.dirty() {
+        dot.key("unsaved").role("status").label("Unsaved changes").help("Unsaved changes").radius(4.0).fill(ui.t.link)
+    } else {
+        dot
+    });
     if s.doc.front.draft {
         title = title.child(tag(ui, "Draft"));
     }
@@ -240,10 +247,10 @@ fn status_bar(ui: &Ui) -> El {
     let (line, column) = doc.caret_position();
     let saved = match (&doc.path, doc.dirty()) {
         (None, _) => "Not in a file",
-        (Some(_), true) => "Edited",
+        (Some(_), true) => "Unsaved",
         (Some(_), false) => "Saved",
     };
-    let mut facts = format!("{words}  ·  {} min  ·  {line}:{column}  ·  {saved}", reading_minutes(doc.scan.words));
+    let mut facts = format!("{words}  ·  {} min  ·  {line}:{column}  ·  ", reading_minutes(doc.scan.words));
     let suggestions = doc.review.items.iter().filter(|item| item.suggestion().is_some()).count();
     let notes = doc.review.items.len() - suggestions;
     if notes > 0 {
@@ -260,7 +267,9 @@ fn status_bar(ui: &Ui) -> El {
             .gap(16.0)
             .px(14.0)
             .child(text(crumbs.join("  ›  ")).font(SMALL).color(ui.t.muted).truncate().grow(1.0))
-            .child(text(facts).key("status-facts").font(SMALL).color(ui.t.muted)),
+            .child(row().items_center()
+                .child(text(facts).key("status-facts").font(SMALL).color(ui.t.muted))
+                .child(text(saved).min_w(48.0).font(SMALL).color(ui.t.muted))),
     )
 }
 
@@ -1004,6 +1013,28 @@ mod tests {
         assert!(rt.find("welcome").is_some());
         assert!(rt.find("editor").is_none());
         rt
+    }
+
+    #[test]
+    fn unsaved_dot_stays_until_the_latest_edit_is_saved() {
+        let mut rt = start();
+        let path = std::env::temp_dir().join(format!("akapit-edits-{}.md", std::process::id()));
+        rt.update(|s, tx| s.open(&path, tx).unwrap());
+        rt.frame(0.1);
+        assert!(rt.find("unsaved").is_none());
+
+        rt.key(KeyEvent { key: Key::Text("One".into()), mods: Default::default() });
+        rt.frame(0.2);
+        assert!(rt.find("unsaved").is_some());
+        let first = rt.state.doc.revision();
+        rt.key(KeyEvent { key: Key::Text(" more".into()), mods: Default::default() });
+        rt.update(|s, _| s.doc.mark_saved(first));
+        rt.frame(0.3);
+        assert!(rt.find("unsaved").is_some());
+
+        rt.update(|s, _| s.doc.mark_saved(s.doc.revision()));
+        rt.frame(0.4);
+        assert!(rt.find("unsaved").is_none());
     }
 
     #[test]
