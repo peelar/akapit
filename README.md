@@ -51,7 +51,8 @@ akapit skill install
 
 Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>F</kbd> and everything but the text goes away. Markdown marks stay hidden until you touch what they mark, front matter becomes a tidy list of properties, and your work saves itself. [More about writing](docs/writing.md)
 
-Four themes come built in, and [your own](docs/themes.md) is a few lines of TOML.
+Five themes come built in, including Riso, inspired by [peelar.dev](https://peelar.dev).
+[Your own theme](docs/themes.md) is a few lines of TOML.
 
 ## Build from source
 

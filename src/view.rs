@@ -100,7 +100,13 @@ fn welcome_content(ui: &Ui, content: El) -> El {
     let mark = row().items_center().gap(4.0)
         .child(el().size(1.5, 48.0).fill(t.accent))
         .child(col().gap(5.0).child(line(34.0, 6.0)).child(line(42.0, 3.0)).child(line(27.0, 3.0)));
-    let name = text("Akapit").font(TextStyle::new(40.0, 700.0).family(t.font)).color(t.text);
+    let mut name = match t.display_font {
+        Some(font) => text("Akapit").font(TextStyle::new(46.0, 900.0).family(font)).color(t.link),
+        None => text("Akapit").font(TextStyle::new(40.0, 700.0).family(t.font)).color(t.text),
+    };
+    if let Some(shadow) = t.display_shadow {
+        name = name.text_shadow(2.0, 1.5, 0.0, shadow);
+    }
     let mut start = col().w_full().max_w(380.0).items_center().child(row().items_center().gap(15.0).child(mark).child(name));
     if let Some(folder) = &ui.s.session.folder {
         let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
@@ -679,7 +685,7 @@ fn styling(ui: &Ui) -> Styling {
         let style = run.style;
         let mut span = Span::new(run.range.start, run.range.end);
         if run.level > 0 {
-            span = span.size((size * HEADING_SCALE[(run.level - 1) as usize]).round()).weight(700.0).color(t.heading);
+            span = span.size((size * HEADING_SCALE[(run.level - 1) as usize]).round()).weight(t.heading_weight).color(t.heading);
         }
         if style.has(Style::STRONG) {
             span = span.weight(700.0);
@@ -692,6 +698,9 @@ fn styling(ui: &Ui) -> Styling {
         }
         if style.has(Style::LINK) {
             span = span.color(t.link);
+            if let Some(color) = t.link_underline {
+                span = span.underline(color);
+            }
         }
         if style.has(Style::CODE) {
             span = span.mono().size((size * 0.88).round());
@@ -795,7 +804,7 @@ fn preview(ui: &Ui) -> El {
     let mut page = col().w_full().max_w(s.settings.width + 2.0 * GUTTER).px(GUTTER).py(56.0);
     // Front matter is not prose, so the title it holds is set as the page's heading instead.
     if let Some(title) = &doc.front.title {
-        let heading = TextStyle::new((size * 1.9).round(), 700.0).family(ui.t.body(&ui.type_).family).lh((size * 2.3).round());
+        let heading = TextStyle::new((size * 1.9).round(), ui.t.heading_weight).family(ui.t.body(&ui.type_).family).lh((size * 2.3).round());
         let mut facts: Vec<String> = doc.front.date.iter().cloned().collect();
         facts.push(format!("{} min read", reading_minutes(doc.scan.words)));
         if doc.front.draft {
@@ -803,7 +812,12 @@ fn preview(ui: &Ui) -> El {
         }
         page = page.child(text(title.as_str()).font(heading).color(ui.t.heading).wrap()).child(text(facts.join("  ·  ")).font(SMALL).color(ui.t.muted).mt(8.0).mb(size * 1.6));
     }
-    let rendered = Markdown::borrowed()
+    let mut markdown = Markdown::borrowed();
+    if let Some(color) = ui.t.link_underline {
+        let link = ui.t.link;
+        markdown = markdown.link_style(move |_| Some((Span::new(0, 0).color(link).underline(color), rune::LinkPaint::new().underline(link))));
+    }
+    let rendered = markdown
         .key("preview")
         .block_keys(doc.scan.blocks.iter().enumerate().map(|(index, block)| (block.start, State::preview_key(index))))
         .windowed(true)

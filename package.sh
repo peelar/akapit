@@ -33,6 +33,8 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Akapit.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/akapit" "$app/Contents/MacOS/akapit"
+cp assets/fonts/Archivo/OFL.txt "$app/Contents/Resources/Archivo-OFL.txt"
+cp assets/fonts/SourceSerif4/OFL.txt "$app/Contents/Resources/SourceSerif4-OFL.txt"
 
 # The icon, in the sizes macOS asks for.
 iconset="$work/Akapit.iconset"

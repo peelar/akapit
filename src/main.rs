@@ -52,6 +52,7 @@ fn gui(launch: Launch, rune_args: Vec<String>) {
     if !launch.headless {
         rune::prewarm_gpu();
     }
+    theme::register_fonts();
     let spec = AppSpec { min_size: Some((520.0, 360.0)), poll: Some(State::poll), ..AppSpec::without_init("Akapit", (1180.0, 760.0), view::view) };
     let mut app = App::new(spec);
     let handle = app.handle();

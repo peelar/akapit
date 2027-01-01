@@ -1,0 +1,16 @@
+# The two inks and essay typography of peelar.dev.
+name = "Riso"
+background = "#f6f3ea"
+text = "#1b1b2f"
+accent = "#ff48b0"
+muted = "#5b5f7a"
+heading = "#1a3791"
+heading_weight = 570
+link = "#2356c5"
+link_underline = "#ff48b0"
+selection = "#ff48b0"
+code_background = "#e7e8e7"
+font = "Riso Serif, Source Serif 4, Georgia"
+mono = "IBM Plex Mono, Menlo"
+display_font = "Archivo ExtraCondensed, Archivo ExtraCondensed Black, Helvetica Neue"
+display_shadow = "#ff48b0"
