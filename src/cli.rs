@@ -12,7 +12,7 @@ use crate::site;
 use crate::state::{Launch, ViewMode};
 
 /// A release is built with its own version (`package.sh`), any other build has the manifest's.
-const VERSION: &str = match option_env!("AKAPIT_VERSION") {
+pub const VERSION: &str = match option_env!("AKAPIT_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };

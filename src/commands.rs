@@ -69,6 +69,7 @@ pub const COMMANDS: &[Command] = &[
     command("site.browser", "Open Page in Browser", "mod+shift+b", "Site"),
     command("site.start", "Start Dev Server", "", "Site"),
     command("site.stop", "Stop Dev Server", "", "Site"),
+    command("app.update", "Restart to Update", "", ""),
     command("app.quit", "Quit Akapit", "mod+q", ""),
 ];
 
@@ -84,9 +85,13 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
         },
         "file.open" => {
             let options = FileDialogOptions { title: "Open File".into(), ..Default::default() }.filter("Markdown", crate::disk::MARKDOWN_EXTENSIONS);
+            s.picking_file = true;
             tx.open_file(options, open_selected);
         }
-        "file.open-folder" => tx.open_folder(FileDialogOptions { title: "Open Folder".into(), ..Default::default() }, open_selected),
+        "file.open-folder" => {
+            s.picking_file = true;
+            tx.open_folder(FileDialogOptions { title: "Open Folder".into(), ..Default::default() }, open_selected);
+        }
         "file.new" => s.open_palette(PaletteMode::NewPost),
         "properties.add" => {
             s.set_focus_mode(false, tx);
@@ -163,6 +168,7 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
             s.ensure_server();
         }
         "site.stop" => s.stop_server(),
+        "app.update" => s.install_update(false, tx)?,
         "app.quit" => {
             s.release_waiters();
             tx.quit();
@@ -173,6 +179,7 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
 }
 
 fn open_selected(s: &mut State, result: FileDialogResult, tx: &mut Tx) {
+    s.picking_file = false;
     match result {
         Ok(Some(path)) => {
             if let Err(error) = s.open(&path, tx) {

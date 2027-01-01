@@ -108,6 +108,8 @@ pub struct PaletteItem {
 pub struct State {
     pub handle: Option<AppHandle<State>>,
     pub config_dir: PathBuf,
+    pub update: Option<crate::update::Update>,
+    pub picking_file: bool,
     pub settings: Settings,
     pub session: Session,
     pub themes: Themes,
@@ -190,6 +192,8 @@ impl State {
         let mut state = State {
             handle,
             config_dir,
+            update: None,
+            picking_file: false,
             settings,
             session,
             themes,
@@ -1183,6 +1187,37 @@ impl State {
         })
     }
 
+    fn restart_blocker(&self) -> Option<&'static str> {
+        if self.doc.conflict.is_some() {
+            Some("Resolve the file conflict before updating.")
+        } else if self.doc.dirty() || self.save_due.is_some() {
+            Some("Save your changes before updating.")
+        } else if self.note_draft.is_some() || !self.doc.props.add.text.is_empty() {
+            Some("Finish your note or property before updating.")
+        } else if self.palette.is_some() || self.picking_file || self.find.is_some() {
+            Some("Close the open dialog or search before updating.")
+        } else if !self.waiters.is_empty() || !self.review_waiters.is_empty() {
+            Some("A command is waiting for this document. Finish it before updating.")
+        } else {
+            None
+        }
+    }
+
+    pub fn install_update(&mut self, automatic: bool, tx: &mut Tx) -> Result<(), String> {
+        if let Some(message) = self.restart_blocker() {
+            return Err(message.into());
+        }
+        let update = self.update.as_mut().filter(|u| u.tag().is_some()).ok_or("No update is ready.")?;
+        // A failed flush must not be retried on every frame. Wait for the next loss of focus.
+        update.cancel_restart(tx);
+        if let Some(disk) = &self.disk {
+            disk.flush()?;
+        }
+        update.install(automatic)?;
+        tx.quit();
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- timers
 
     /// Runs at the start of every frame: timers that came due, and work that waits for the
@@ -1191,6 +1226,14 @@ impl State {
         let mut changed = false;
         // A scan that lags the text would paint styles at the wrong offsets.
         self.doc.refresh();
+        if let (Some(update), Some(handle)) = (&mut self.update, &self.handle)
+            && update.poll(handle, clock, tx)
+            && self.server.is_none()
+            && self.restart_blocker().is_none()
+            && let Err(error) = self.install_update(true, tx)
+        {
+            eprintln!("akapit update: {error}");
+        }
         if self.reveal_due {
             // The caret has a place to scroll to only once a frame has laid the text out.
             if clock > 0.0 {
@@ -1260,4 +1303,37 @@ pub fn plural(count: usize, one: &str, many: &str) -> String {
 /// Minutes to read `words` at 220 a minute, the pace peelar.dev prints under a title.
 pub fn reading_minutes(words: usize) -> usize {
     words.div_ceil(220)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_waits_for_edits_prompts_and_waiting_commands() {
+        let mut s = State::new(None, &Launch { headless: true, ..Default::default() });
+        assert!(s.restart_blocker().is_none());
+        s.doc.replace_all("Unsaved work");
+        assert!(s.restart_blocker().is_some());
+        s.doc.mark_saved(s.doc.revision());
+        s.doc.conflict = Some("External edit".into());
+        assert!(s.restart_blocker().is_some());
+        s.doc.conflict = None;
+        s.note_draft = Some(0..3);
+        assert!(s.restart_blocker().is_some());
+        s.note_draft = None;
+        s.doc.props.add = TextEdit::new("title");
+        assert!(s.restart_blocker().is_some());
+        s.doc.props.add = TextEdit::new("");
+        s.open_palette(PaletteMode::NewPost);
+        assert!(s.restart_blocker().is_some());
+        s.palette = None;
+        s.picking_file = true;
+        assert!(s.restart_blocker().is_some());
+        s.picking_file = false;
+        s.review_waiters.push(Box::new(|_| {}));
+        assert!(s.restart_blocker().is_some());
+        s.review_waiters.clear();
+        assert!(s.restart_blocker().is_none());
+    }
 }

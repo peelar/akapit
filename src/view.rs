@@ -119,8 +119,31 @@ fn welcome_content(ui: &Ui, content: El) -> El {
     start.child(col().w_full().items_center().mt(30.0).min_h(3.0 * 44.0 + 2.0 * 4.0).child(content))
 }
 
+fn update_button(ui: &Ui) -> Option<El> {
+    let tag = ui.s.update.as_ref()?.tag()?;
+    Some(row()
+        .key("install-update")
+        .role("button")
+        .label(format!("Restart to update to {tag}"))
+        .help("A new version is ready. Akapit restarts to install it.")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ui.t.link)
+        .items_center()
+        .px(8.0)
+        .h(26.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .hover_fill(ui.t.text.alpha(0.08))
+        .on_press(|s: &mut State, tx: &mut Tx| run_command(s, "app.update", tx))
+        .child(text(format!("Update to {tag}")).font(SMALL).color(ui.t.muted)))
+}
+
+fn update_bar(ui: &Ui) -> El {
+    row().h(TOP).w_full().items_center().pr(10.0).window_drag().child(el().grow(1.0)).children(update_button(ui))
+}
+
 fn welcome(ui: &Ui) -> El {
-    let window = col().key("welcome").w_full().h_full().child(el().w_full().h(TOP).window_drag());
+    let window = col().key("welcome").w_full().h_full().child(update_bar(ui));
     if ui.s.palette.is_some() {
         return window;
     }
@@ -192,7 +215,8 @@ fn top_bar(ui: &Ui) -> El {
     // With the sidebar closed, the bar starts under the traffic lights and has to clear them.
     let lead = if s.session.sidebar { 10.0 } else { ui.lights.max(10.0) };
     col().w_full().h(TOP).child(
-        row().w_full().h(TOP - 1.0).items_center().gap(10.0).pl(lead).pr(12.0).window_drag().child(toggle).child(title).child(el().grow(1.0)).child(views),
+        row().w_full().h(TOP - 1.0).items_center().gap(10.0).pl(lead).pr(12.0).window_drag().child(toggle).child(title).child(el().grow(1.0))
+            .children(if s.session.sidebar { None } else { update_button(ui) }).child(views),
     ).child(rule_horizontal(ui))
 }
 
@@ -320,7 +344,7 @@ fn sidebar(ui: &Ui) -> El {
     col()
         .w(SIDEBAR)
         .h_full()
-        .child(el().h(TOP).w_full().window_drag())
+        .child(if s.session.sidebar { update_bar(ui) } else { el().h(TOP) })
         .child(col().key("sidebar-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar(ui.k))
 }
 

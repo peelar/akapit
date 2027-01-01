@@ -11,6 +11,8 @@
 set -eu
 cd "$(dirname "$0")"
 
+# Only published bundles should replace themselves with a GitHub release.
+unset AKAPIT_VERSION
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 out=""
 if [ "${1:-}" = "--zip" ]; then
@@ -19,6 +21,7 @@ if [ "${1:-}" = "--zip" ]; then
     exit 2
   fi
   version="${2#v}"
+  export AKAPIT_VERSION="$version"
   mkdir -p "$3"
   out="$(cd "$3" && pwd)"
 elif [ $# -gt 0 ]; then
@@ -26,7 +29,7 @@ elif [ $# -gt 0 ]; then
   exit 2
 fi
 
-AKAPIT_VERSION="$version" cargo build --release --locked
+cargo build --release --locked
 target="${CARGO_TARGET_DIR:-target}/release"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

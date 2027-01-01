@@ -16,7 +16,7 @@
 curl -fsSL https://github.com/peelar/akapit/releases/latest/download/install-mac.sh | sh
 ```
 
-For Macs with Apple silicon. It puts Akapit in `~/Applications` and the `akapit` command in `~/.local/bin`. Run it again to update, or add `-s -- --uninstall` after `sh` to remove it.
+For Macs with Apple silicon. It puts Akapit in `~/Applications` and the `akapit` command in `~/.local/bin`. Add `-s -- --uninstall` after `sh` to remove it.
 
 Then open a post, or a whole folder of them:
 
@@ -24,6 +24,12 @@ Then open a post, or a whole folder of them:
 akapit post.md
 akapit ~/blog
 ```
+
+### Updates
+
+Akapit checks for updates at launch and every five minutes. When a download is ready, click **Update** to restart now or leave Akapit in the background for two minutes. Akapit waits until changes are saved, dialogs are closed, and active jobs have finished before restarting automatically.
+
+If your version predates automatic updates, quit Akapit and run the installer once more. Builds from source stay on the version you built.
 
 ## See the real page as you write
 
