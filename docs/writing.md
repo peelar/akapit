@@ -1,7 +1,10 @@
 # Writing
 
-`akapit post.md` opens a file, and `akapit ~/blog` opens a folder. The window has three views,
-switched in the top bar or with ⌘1, ⌘2 and ⌘3:
+Akapit reopens your last file or folder. On the first launch, open a Markdown file (⌘O),
+open a folder (⇧⌘O), or start a new post (⌘N) and choose where to save it.
+
+From the command line, `akapit post.md` opens a file and `akapit ~/blog` opens a folder.
+Switch views in the top bar or with ⌘1, ⌘2 and ⌘3.
 
 | View | Shows |
 | --- | --- |

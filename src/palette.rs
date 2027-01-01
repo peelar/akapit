@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rune::{TextEdit, Tx};
+use rune::{FileDialogOptions, TextEdit, Tx};
 use rune_kit::headless::score_combobox_match;
 
 use crate::commands::{self, COMMANDS};
@@ -95,7 +95,11 @@ impl State {
     /// folder at hand when there is no site.
     fn new_post_items(&self) -> Vec<PaletteItem> {
         let Some(site) = self.site.as_ref().filter(|site| !site.config.collections.is_empty()) else {
-            return vec![PaletteItem { id: "new:".into(), label: "Create here".into(), detail: "Next to the open file".into() }];
+            if self.session.folder.is_none() && self.doc.path.is_none() {
+                return vec![PaletteItem { id: "choose-folder:".into(), label: "Choose Folder…".into(), detail: String::new() }];
+            }
+            let detail = self.session.folder.as_ref().map_or_else(|| "Next to the open file".into(), |dir| dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().into_owned());
+            return vec![PaletteItem { id: "new:".into(), label: "Create here".into(), detail }];
         };
         let current = self.doc.path.as_deref().and_then(|p| site.collection_of(p)).map(|c| c.name.clone());
         let mut items: Vec<PaletteItem> = site
@@ -125,11 +129,29 @@ impl State {
             }
             "cmd" => commands::run(self, rest, tx),
             "theme" => self.set_theme(rest),
-            "new" => {
+            "new" | "choose-folder" => {
                 let title = self.palette_query.text.trim().to_string();
                 if title.is_empty() {
                     // Nothing typed yet: keep asking.
                     self.palette = Some(palette);
+                    return;
+                }
+                if kind == "choose-folder" {
+                    // Keep the title in place if the picker is cancelled or the file already exists.
+                    self.palette = Some(palette);
+                    let options = FileDialogOptions {
+                        title: "Choose a Folder for the New Post".into(),
+                        confirm_label: Some("Create Post".into()),
+                        ..Default::default()
+                    };
+                    tx.open_folder(options, move |s: &mut State, result, tx| match result {
+                        Ok(Some(dir)) => match s.create_post(&title, &dir, None, tx) {
+                            Ok(_) => s.palette = None,
+                            Err(error) => s.show_toast(error, tx),
+                        },
+                        Ok(None) => {}
+                        Err(error) => s.show_toast(error.to_string(), tx),
+                    });
                     return;
                 }
                 self.new_post(&title, Some(rest).filter(|name| !name.is_empty()), None, tx).map(|_| ())

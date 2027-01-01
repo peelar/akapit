@@ -4,8 +4,8 @@
 use std::ops::Range;
 
 use rune::tok::motion;
-use rune::{Color, Cursor, Cx, El, LineFill, LineWidgetHeight, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, row, text, text_input};
-use rune_kit::{Checkbox, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, SegmentedControl};
+use rune::{Color, Cursor, Cx, El, LineFill, LineWidgetHeight, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune_kit::{Checkbox, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, SegmentedControl, glyphs};
 
 use crate::commands;
 use crate::disk::{Entry, Section};
@@ -51,26 +51,6 @@ struct Ui<'a> {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (theme, md) = s.theme(cx.system_dark());
     let ui = Ui { s, t: theme, k: &theme.kit, md, type_: s.typography(), lights: cx.chrome_insets().leading, window_height: cx.window_size().1 };
-    let focus = s.focus_mode;
-
-    let sidebar_width = if s.session.sidebar && !focus { SIDEBAR } else { 0.0 };
-    let side = el().key("sidebar").h_full().animated_width(sidebar_width, motion::GLIDE).clip_x().fill(ui.k.c.bg_deep).child(sidebar(&ui));
-
-    let mut panes = row().grow(1.0).min_h(0.0).w_full().child(editor(&ui));
-    if !focus {
-        panes = match s.view {
-            ViewMode::Write => panes,
-            ViewMode::Preview => panes.child(rule_vertical(&ui)).child(preview(&ui)),
-            ViewMode::Site => panes.child(rule_vertical(&ui)).child(site(&ui)),
-        };
-    }
-
-    let mut main = col().grow(1.0).min_w(0.0).h_full().child(collapsing("top", TOP, focus, top_bar(&ui)));
-    if s.doc.conflict.is_some() && !focus {
-        main = main.child(conflict_banner(&ui));
-    }
-    main = main.child(panes).child(collapsing("status", STATUS, focus, status_bar(&ui)));
-
     let mut layer = Vec::new();
     if let Some(message) = &s.toast {
         layer.push(toast(&ui, message));
@@ -84,9 +64,90 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(theme.bg)
         .on_spellcheck(s.session.spellcheck, |s: &mut State, on: bool, _: &mut Tx| s.set_spellcheck(on))
         .on_spellcheck_languages(|s: &mut State, languages: Vec<String>, _: &mut Tx| s.set_spell_languages(languages))
-        .child(side)
-        .child(main);
+        .child(if s.welcoming() { welcome(&ui) } else { workspace(&ui) });
     rune_kit::root(window, layer)
+}
+
+fn workspace(ui: &Ui) -> El {
+    let s = ui.s;
+    let focus = s.focus_mode;
+
+    let sidebar_width = if s.session.sidebar && !focus { SIDEBAR } else { 0.0 };
+    let side = el().key("sidebar").h_full().animated_width(sidebar_width, motion::GLIDE).clip_x().fill(ui.k.c.bg_deep).child(sidebar(ui));
+
+    let mut panes = row().grow(1.0).min_h(0.0).w_full().child(editor(ui));
+    if !focus {
+        panes = match s.view {
+            ViewMode::Write => panes,
+            ViewMode::Preview => panes.child(rule_vertical(ui)).child(preview(ui)),
+            ViewMode::Site => panes.child(rule_vertical(ui)).child(site(ui)),
+        };
+    }
+
+    let mut main = col().grow(1.0).min_w(0.0).h_full().child(collapsing("top", TOP, focus, top_bar(ui)));
+    if s.doc.conflict.is_some() && !focus {
+        main = main.child(conflict_banner(ui));
+    }
+    main = main.child(panes).child(collapsing("status", STATUS, focus, status_bar(ui)));
+
+    row().w_full().h_full().child(side).child(main)
+}
+
+fn welcome_content(ui: &Ui, content: El) -> El {
+    let t = ui.t;
+    // The ruled page on the app icon, in the current theme's ink.
+    let line = |width, height| el().size(width, height).radius(height / 2.0).fill(t.heading);
+    let mark = row().items_center().gap(4.0)
+        .child(el().size(1.5, 48.0).fill(t.accent))
+        .child(col().gap(5.0).child(line(34.0, 6.0)).child(line(42.0, 3.0)).child(line(27.0, 3.0)));
+    let name = text("Akapit").font(TextStyle::new(40.0, 700.0).family(t.font)).color(t.text);
+    let mut start = col().w_full().max_w(380.0).items_center().child(row().items_center().gap(15.0).child(mark).child(name));
+    if let Some(folder) = &ui.s.session.folder {
+        let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
+        let folder = row().key("welcome-folder").mt(12.0).items_center().gap(6.0).help(folder.display().to_string())
+            .child(icon(&glyphs::FOLDER, 14.0).color(t.muted))
+            .child(text(name.as_ref()).font(LABEL).color(t.muted).truncate().max_w(290.0));
+        start = start.child(folder);
+    }
+    // Reserve the same space for the title prompt as for the three actions.
+    start.child(col().w_full().items_center().mt(30.0).min_h(3.0 * 44.0 + 2.0 * 4.0).child(content))
+}
+
+fn welcome(ui: &Ui) -> El {
+    let window = col().key("welcome").w_full().h_full().child(el().w_full().h(TOP).window_drag());
+    if ui.s.palette.is_some() {
+        return window;
+    }
+    let t = ui.t;
+    let mut actions = col().w(310.0).gap(4.0);
+    for (command, glyph) in [
+        (&commands::OPEN_FILE, &glyphs::FILE_TEXT),
+        (&commands::OPEN_FOLDER, &glyphs::FOLDER),
+        (&commands::NEW_POST, &glyphs::PLUS),
+    ] {
+        let id = command.id;
+        let action = row()
+            .key(format!("run:{id}"))
+            .role("button")
+            .label(command.title)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, t.link)
+            .w_full()
+            .h(44.0)
+            .items_center()
+            .gap(12.0)
+            .px(14.0)
+            .radius(8.0)
+            .cursor(Cursor::Pointer)
+            .fill(t.text.alpha(0.045))
+            .hover_fill(t.link.alpha(0.12))
+            .on_press(move |s: &mut State, tx: &mut Tx| run_command(s, id, tx))
+            .child(icon(glyph, 18.0).color(t.link))
+            .child(text(command.title).font(TextStyle::new(14.0, 500.0)).color(t.text).grow(1.0))
+            .child(text(commands::shortcut_label(command)).font(LABEL).color(t.muted));
+        actions = actions.child(action);
+    }
+    window.child(col().w_full().grow(1.0).center().pb(TOP).child(welcome_content(ui, actions)))
 }
 
 /// A bar that folds away in focus mode.
@@ -844,7 +905,7 @@ fn palette(ui: &Ui, layer: &mut Vec<El>) {
     // A sheet of the page's own colour, lifted a little, with a hairline under the field.
     let surface = if t.dark { t.bg.mix(t.text, 0.07) } else { t.bg.mix(Color::WHITE, 0.6) };
     let panel = col()
-        .w(540.0)
+        .w_full().max_w(540.0)
         .radius(12.0)
         .fill(surface)
         .border(1.0, t.text.alpha(0.12))
@@ -852,11 +913,17 @@ fn palette(ui: &Ui, layer: &mut Vec<El>) {
         .child(field)
         .child(el().h(1.0).w_full().fill(t.text.alpha(0.08)))
         .child(list);
+    let layout = col().items_center().px(16.0);
+    let (layout, panel) = if s.welcoming() && palette.mode == PaletteMode::NewPost && palette.items.len() == 1 {
+        (layout.justify_center(), welcome_content(ui, panel))
+    } else {
+        (layout.pt((ui.window_height * 0.16).round()), panel)
+    };
     rune_kit::headless::Dialog::new("palette")
         .open(true)
         .label(title)
         .scrim(el())
-        .layer_box(col().items_center().pt((ui.window_height * 0.16).round()))
+        .layer_box(layout)
         .content(panel)
         .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_palette(tx))
         .build(layer);
@@ -884,4 +951,100 @@ fn palette_row(ui: &Ui, index: usize, item: &PaletteItem, active: bool) -> El {
         })
         .child(text(item.label.as_str()).font(FIELD).color(ui.t.text).truncate().grow(1.0))
         .child(text(item.detail.as_str()).font(SMALL).color(ui.t.faint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Launch;
+    use rune::{Env, FileDialogKind, Key, KeyEvent, Runtime};
+
+    fn start() -> Runtime<State> {
+        let state = State::new(None, &Launch { headless: true, ..Default::default() });
+        let mut rt = Runtime::new(state, view, (520.0, 360.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("welcome").is_some());
+        assert!(rt.find("editor").is_none());
+        rt
+    }
+
+    #[test]
+    fn cancel_stays_on_welcome_and_even_a_blank_file_opens_the_editor() {
+        let mut rt = start();
+        rt.click("run:file.open-folder");
+        assert_eq!(rt.file_dialog().unwrap().0, FileDialogKind::Folder);
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.1);
+        assert!(rt.find("welcome").is_some());
+
+        let path = std::env::temp_dir().join(format!("akapit-blank-{}.md", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        rt.click("run:file.open");
+        assert_eq!(rt.file_dialog().unwrap().0, FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.2);
+        assert_eq!(rt.state.doc.path.as_ref(), Some(&path));
+        assert!(rt.find("welcome").is_none());
+        assert!(rt.find("editor").is_some());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_empty_folder_offers_to_create_the_post_there() {
+        let mut rt = start();
+        let dir = std::env::temp_dir().join(format!("akapit-empty-folder-{}", std::process::id()));
+        let empty = dir.join("Notes");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(dir.join("existing.md"), "# Existing").unwrap();
+        rt.click("run:file.open-folder");
+        rt.resolve_file_dialog(Some(dir.clone())).unwrap();
+        rt.frame(0.1);
+        assert_eq!(rt.state.doc.path, Some(dir.join("existing.md")));
+
+        rt.update(|s, tx| s.open(&empty, tx).unwrap());
+        rt.frame(0.2);
+        assert!(rt.state.session.file.is_none());
+        rt.click("run:file.new");
+        rt.frame(0.3);
+        rt.key(KeyEvent { key: Key::Text("Draft".into()), mods: Default::default() });
+        rt.frame(0.4);
+        rt.click("palette:new:");
+        rt.frame(0.5);
+        assert!(rt.file_dialog().is_none());
+        assert_eq!(rt.state.doc.path, Some(empty.join("draft.md")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_post_keeps_its_title_on_cancel_then_opens_in_the_chosen_folder() {
+        let mut rt = start();
+        rt.click("run:file.new");
+        rt.frame(0.1);
+        rt.key(KeyEvent { key: Key::Text("First post".into()), mods: Default::default() });
+        rt.frame(0.2);
+        rt.click("palette:choose-folder:");
+        assert_eq!(rt.file_dialog().unwrap().0, FileDialogKind::Folder);
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.3);
+        assert_eq!(rt.state.palette_query.text, "First post");
+
+        let dir = std::env::temp_dir().join(format!("akapit-first-post-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("first-post.md");
+        std::fs::write(&path, "An earlier draft").unwrap();
+        rt.click("palette:choose-folder:");
+        rt.resolve_file_dialog(Some(dir.clone())).unwrap();
+        rt.frame(0.4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "An earlier draft");
+        assert!(rt.state.toast.as_deref().unwrap().contains("already exists"));
+        std::fs::remove_file(&path).unwrap();
+
+        rt.click("palette:choose-folder:");
+        rt.resolve_file_dialog(Some(dir.clone())).unwrap();
+        rt.frame(0.5);
+        assert_eq!(rt.state.doc.path.as_ref(), Some(&path));
+        assert!(std::fs::read_to_string(path).unwrap().contains("title: \"First post\""));
+        assert!(rt.find("editor").is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -201,8 +201,10 @@ fn walk(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
+
 pub fn is_markdown(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") || ext.eq_ignore_ascii_case("mdx"))
+    path.extension().is_some_and(|ext| MARKDOWN_EXTENSIONS.iter().any(|suffix| ext.eq_ignore_ascii_case(suffix)))
 }
 
 /// A file's sidebar row. Only the start of the file is read, and only when the file changed

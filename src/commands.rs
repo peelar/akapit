@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use rune::{Chord, Key, KeyEvent, MenuItem, Shortcut, Tx};
+use rune::{Chord, FileDialogOptions, FileDialogResult, Key, KeyEvent, MenuItem, Shortcut, Tx};
 
 use crate::state::{PaletteMode, State, ViewMode};
 
@@ -20,9 +20,15 @@ const fn command(id: &'static str, title: &'static str, keys: &'static str, menu
     Command { id, title, keys, menu }
 }
 
+pub const OPEN_FILE: Command = command("file.open", "Open File…", "mod+o", "File");
+pub const OPEN_FOLDER: Command = command("file.open-folder", "Open Folder…", "mod+shift+o", "File");
+pub const NEW_POST: Command = command("file.new", "New Post…", "mod+n", "File");
+
 pub const COMMANDS: &[Command] = &[
+    OPEN_FILE,
+    OPEN_FOLDER,
+    NEW_POST,
     command("palette.open", "Go to File or Command…", "mod+p", "File"),
-    command("file.new", "New Post…", "mod+n", "File"),
     command("file.save", "Save", "mod+s", "File"),
     command("properties.add", "Add Property", "", "File"),
     command("file.reveal", "Reveal in Finder", "", "File"),
@@ -76,6 +82,11 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
             Some(_) => s.palette = None,
             None => s.open_palette(PaletteMode::Commands),
         },
+        "file.open" => {
+            let options = FileDialogOptions { title: "Open File".into(), ..Default::default() }.filter("Markdown", crate::disk::MARKDOWN_EXTENSIONS);
+            tx.open_file(options, open_selected);
+        }
+        "file.open-folder" => tx.open_folder(FileDialogOptions { title: "Open Folder".into(), ..Default::default() }, open_selected),
         "file.new" => s.open_palette(PaletteMode::NewPost),
         "properties.add" => {
             s.set_focus_mode(false, tx);
@@ -159,6 +170,18 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
         _ => return Err(format!("No command named {id}. `akapit commands` lists them.")),
     }
     Ok(())
+}
+
+fn open_selected(s: &mut State, result: FileDialogResult, tx: &mut Tx) {
+    match result {
+        Ok(Some(path)) => {
+            if let Err(error) = s.open(&path, tx) {
+                s.show_toast(error, tx);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => s.show_toast(error.to_string(), tx),
+    }
 }
 
 fn edit(s: &mut State, tx: &mut Tx, change: impl FnOnce(&mut State)) {

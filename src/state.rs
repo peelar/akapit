@@ -99,7 +99,7 @@ pub enum PaletteMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteItem {
-    /// `file:<path>`, `cmd:<id>`, `head:<byte offset>`, `theme:<id>` or `new:<collection>`.
+    /// `file:<path>`, `cmd:<id>`, `head:<byte offset>`, `theme:<id>`, `new:<collection>` or `choose-folder:`.
     pub id: String,
     pub label: String,
     pub detail: String,
@@ -233,14 +233,14 @@ impl State {
         {
             state.disk = Some(Disk::start(move |event| handle.update(move |s: &mut State, tx| s.disk_event(event, tx))));
         }
-        let start = launch.open.clone().or_else(|| state.session.folder.clone()).or_else(|| state.session.file.clone());
-        if let Some(path) = start {
-            // The session's file opens inside the session's folder, so both come back.
-            let file = state.session.file.clone().filter(|_| launch.open.is_none());
-            let result = state.show_path(&path).and_then(|()| file.map_or(Ok(()), |file| state.show_path(&file)));
-            if let Err(error) = result {
-                state.toast = Some(error);
-            }
+        // Only an explicit path can name a file that hasn't been created yet.
+        state.session.folder = state.session.folder.filter(|path| path.is_dir());
+        state.session.file = state.session.file.filter(|file| file.is_file() && state.session.folder.as_ref().is_none_or(|dir| file.starts_with(dir)));
+        let start = launch.open.clone().or_else(|| state.session.file.clone()).or_else(|| state.session.folder.clone());
+        if let Some(path) = start
+            && let Err(error) = state.show_path(&path)
+        {
+            state.toast = Some(error);
         }
         if launch.headless {
             state.sections = disk::list_now(&state.roots());
@@ -316,11 +316,18 @@ impl State {
 
     // ---------------------------------------------------------------- opening
 
+    /// An empty file is still a document. Only the unused scratch buffer gets the start screen.
+    pub fn welcoming(&self) -> bool {
+        self.doc.path.is_none() && !self.doc.dirty() && !self.focus_mode && !self.adding_property && self.find.is_none()
+    }
+
     /// Opens a file or folder and brings the editor to it.
     pub fn open(&mut self, path: &Path, tx: &mut Tx) -> Result<(), String> {
         let was = self.doc.path.clone();
         self.show_path(path)?;
-        tx.focus("editor", false);
+        if !self.welcoming() {
+            tx.focus_when_shown("editor", false);
+        }
         if self.doc.path != was {
             tx.scroll_to_instant("editor-scroll", 0.0, 0.0);
         }
@@ -332,14 +339,26 @@ impl State {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         if path.is_dir() {
             self.session.folder = Some(path.clone());
-            self.sync_place();
-            // A folder alone shows nothing to write in, so open what was worked on last.
             let inside = self.doc.path.as_ref().is_some_and(|p| p.starts_with(&path));
-            let newest = disk::list_now(&self.roots()).into_iter().flat_map(|s| s.entries).map(|e| e.path).next();
-            return match newest.filter(|_| !inside) {
-                Some(file) => self.show_file(file),
-                None => Ok(()),
-            };
+            if !inside {
+                // Look in the new site's collections before committing the new session.
+                self.sync_site(&path);
+                if let Some(file) = disk::list_now(&self.roots()).into_iter().flat_map(|s| s.entries).next() {
+                    return self.show_file(file.path);
+                }
+                // An empty folder has no document to replace the previous folder's file.
+                if self.doc.path.is_some() {
+                    self.close_doc();
+                    self.doc = Doc::scratch();
+                    self.review_stored = false;
+                    self.adding_property = false;
+                    self.find = None;
+                    self.focus_mode = false;
+                }
+                self.session.file = None;
+            }
+            self.sync_place();
+            return Ok(());
         }
         if self.session.folder.as_ref().is_some_and(|folder| !path.starts_with(folder)) {
             self.session.folder = None;
@@ -364,6 +383,7 @@ impl State {
         self.review_stored = !review.items.is_empty();
         self.doc.set_review(review);
         self.refind();
+        self.sync_site(&path);
         self.session.file = Some(path);
         self.sync_place();
         Ok(())
@@ -394,16 +414,8 @@ impl State {
         }
     }
 
-    /// Brings the site, the sidebar, the file watcher and the saved session in line with the
-    /// open file and folder.
-    fn sync_place(&mut self) {
-        // A folder that was just opened decides the site until a file inside it is open.
-        let anchor = match (&self.doc.path, &self.session.folder) {
-            (Some(file), Some(folder)) if !file.starts_with(folder) => Some(folder.clone()),
-            (Some(file), _) => Some(file.clone()),
-            (None, folder) => folder.clone(),
-        };
-        let found = anchor.as_deref().and_then(Site::find);
+    fn sync_site(&mut self, anchor: &Path) {
+        let found = Site::find(anchor);
         let (site, error) = match found {
             Some(Ok(site)) => (Some(site), None),
             Some(Err(error)) => (None, Some(error)),
@@ -415,6 +427,10 @@ impl State {
         }
         self.site = site;
         self.site_error = error;
+    }
+
+    /// Update the sidebar, watcher and saved session once the file and folder are settled.
+    fn sync_place(&mut self) {
         if self.view == ViewMode::Site {
             self.ensure_server();
         }
@@ -1024,6 +1040,10 @@ impl State {
                 (dir.ok_or("Open a folder or a file first, so the new post has somewhere to go.")?, None)
             }
         };
+        self.create_post(title, &dir, template.as_deref(), tx)
+    }
+
+    pub fn create_post(&mut self, title: &str, dir: &Path, template: Option<&str>, tx: &mut Tx) -> Result<PathBuf, String> {
         let slug = front::slugify(title);
         if slug.is_empty() {
             return Err("The title needs at least one letter or number to make a file name.".into());
@@ -1032,8 +1052,8 @@ impl State {
         if path.exists() {
             return Err(format!("{} already exists.", path.display()));
         }
-        let text = front::fill_template(template.as_deref().unwrap_or(site::DEFAULT_TEMPLATE), title, &slug);
-        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)).map_err(|e| format!("Could not create {}: {e}", path.display()))?;
+        let text = front::fill_template(template.unwrap_or(site::DEFAULT_TEMPLATE), title, &slug);
+        std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, text)).map_err(|e| format!("Could not create {}: {e}", path.display()))?;
         self.open(&path, tx)?;
         self.doc.edit.set_caret(self.doc.body().len());
         Ok(path)
@@ -1210,7 +1230,7 @@ impl State {
                 }
             }
         }
-        let title = format!("{} — Akapit", self.doc.title());
+        let title = if self.welcoming() { "Akapit".into() } else { format!("{} — Akapit", self.doc.title()) };
         if title != self.title_shown {
             tx.set_title(title.clone());
             self.title_shown = title;
