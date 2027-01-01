@@ -1085,6 +1085,29 @@ mod tests {
     }
 
     #[test]
+    fn a_site_set_up_or_changed_while_its_file_is_open_is_found() {
+        let mut rt = start();
+        let dir = std::env::temp_dir().join(format!("akapit-late-site-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("post.md");
+        std::fs::write(&path, "# Post").unwrap();
+        rt.update(|s, tx| s.open(&path, tx).unwrap());
+        rt.update(|s, tx| s.set_view(ViewMode::Site, tx));
+        assert_eq!(rt.state.page_url(), None);
+
+        let config = |port: u16| format!("[site]\ndev = \"x\"\nurl = \"http://localhost:{port}\"\n[[collection]]\nname = \"Blog\"\ndir = \".\"\n");
+        for (port, command) in [(4321, "site.reload"), (4322, "view.site")] {
+            std::fs::write(dir.join(crate::site::CONFIG_FILE), config(port)).unwrap();
+            rt.update(|s, tx| crate::commands::run(s, command, tx).unwrap());
+            assert!(rt.state.page_url().unwrap().starts_with(&format!("http://localhost:{port}/")), "{command}");
+        }
+        std::fs::write(dir.join(crate::site::CONFIG_FILE), config(4323)).unwrap();
+        rt.update(|s, tx| s.open(&path, tx).unwrap());
+        assert!(rt.state.page_url().unwrap().starts_with("http://localhost:4323/"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn first_post_keeps_its_title_on_cancel_then_opens_in_the_chosen_folder() {
         let mut rt = start();
         rt.click("run:file.new");

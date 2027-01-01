@@ -372,6 +372,7 @@ impl State {
 
     fn show_file(&mut self, path: PathBuf) -> Result<(), String> {
         if self.doc.path.as_ref() == Some(&path) {
+            self.refresh_site();
             return Ok(());
         }
         // A path that does not exist yet opens empty and is created by the first save.
@@ -425,12 +426,25 @@ impl State {
             Some(Err(error)) => (None, Some(error)),
             None => (None, None),
         };
-        if site.as_ref().map(|s| &s.root) != self.site.as_ref().map(|s| &s.root) {
+        let server = |site: &Option<Site>| site.as_ref().map(|s| (s.root.clone(), s.config.site.clone()));
+        if server(&site) != server(&self.site) {
             self.server = None;
             self.server_status = ServerStatus::Stopped;
         }
         self.site = site;
         self.site_error = error;
+    }
+
+    /// Reads the site's `akapit.toml` again, for one written or changed while its file was open.
+    pub fn refresh_site(&mut self) {
+        let Some(anchor) = self.doc.path.clone().or_else(|| self.session.folder.clone()) else { return };
+        self.sync_site(&anchor);
+        if self.view == ViewMode::Site {
+            self.ensure_server();
+        }
+        if let Some(disk) = &self.disk {
+            disk.send(disk::Request::List(self.roots()));
+        }
     }
 
     /// Update the sidebar, watcher and saved session once the file and folder are settled.
@@ -899,7 +913,7 @@ impl State {
         (self.site_at, self.site_follow_due) = (None, view == ViewMode::Site);
         self.follow_caret(tx);
         if view == ViewMode::Site {
-            self.ensure_server();
+            self.refresh_site();
             tx.wake_after_key(WEB, Duration::from_millis(30));
         }
         self.persist();

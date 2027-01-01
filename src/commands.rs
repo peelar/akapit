@@ -156,12 +156,16 @@ pub fn run(s: &mut State, id: &str, tx: &mut Tx) -> Result<(), String> {
         "format.italic" => edit(s, tx, |s| s.doc.toggle_wrap("_")),
         "format.code" => edit(s, tx, |s| s.doc.toggle_wrap("`")),
         "format.link" => edit(s, tx, |s| s.doc.insert_link()),
-        "site.reload" => s.web.reload(),
+        "site.reload" => {
+            s.refresh_site();
+            s.web.reload();
+        }
         "site.browser" => {
             let url = s.page_url().ok_or("This file is not part of a site. Run `akapit init` in the site's folder to set one up.")?;
             tx.open_url(&url).map_err(|e| e.to_string())?;
         }
         "site.start" => {
+            s.refresh_site();
             if s.site.is_none() {
                 return Err(s.site_error.clone().unwrap_or_else(|| "This file is not part of a site. Run `akapit init` in the site's folder to set one up.".into()));
             }

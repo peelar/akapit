@@ -444,7 +444,9 @@ fn init(dir: &Path, force: bool) -> ExitCode {
         return fail(&format!("Could not write {}: {e}", file.display()), 1);
     }
     println!("Wrote {}:\n\n{config}", file.display());
-    println!("Check the dev command, the address and each collection's route, then open a file from the site and switch to the Site view.");
+    println!("Check the dev command, the address and each collection's route, then open a file from the site and switch to the Site view. A dev server already running at the address is used as it is.");
+    // An open window finds the new site at once. Without one there is nothing to tell.
+    let _ = ipc::request(&ipc::socket_path(), &Request::Run { id: "site.reload".into() });
     ExitCode::SUCCESS
 }
 
